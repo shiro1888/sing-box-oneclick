@@ -58,13 +58,13 @@ PY="${PYTHON:-python3}"
 # 但本次命令行显式传的 env 仍要赢 —— 见 do_install 里的 merge_env_defaults。
 # 已下线参数的显式传入必须直接报错: 否则用户以为开了端口跳跃/暴力带宽, 实际配置里没有,
 # 排查方向会被彻底带偏。老 env 文件里的同名键不走这条(load_node_env 会读入后丢弃)。
-for _legacy in HY2_HOP_RANGE HY2_UP HY2_DOWN HY2_UP_MBPS HY2_DOWN_MBPS; do
+for _legacy in VLESS_PORT REALITY_SNI HY2_HOP_RANGE HY2_UP HY2_DOWN HY2_UP_MBPS HY2_DOWN_MBPS; do
   eval "_legacy_val=\${$_legacy:-}"
-  [ -z "$_legacy_val" ] || die "$_legacy 已下线(2026-10 现网口径: HY2 固定 UDP 443 + 自动拥塞控制), 请去掉该参数后重跑"
+  [ -z "$_legacy_val" ] || die "$_legacy 已下线(2026-10 现网口径: VLESS/Reality/CF 与 HY2 端口跳跃/人工带宽均已退休), 请去掉该参数后重跑"
 done
 unset _legacy _legacy_val
 
-for _v in LIMIT_GB COUNT_MODE EXPIRE_AT INTERFACE DOMAIN AIRPORT_NAME NODE_ADDR \
+for _v in LIMIT_GB COUNT_MODE EXPIRE_AT INTERFACE DOMAIN AIRPORT_NAME NODE_ADDR PUBLIC_IP SUB_HOST ADMIN_PORT \
           HY2_PORT ANYTLS_PORT SS_PORT SS_METHOD TLS_SNI SUB_TLS SUB_CERT SUB_KEY \
           ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP; do
   eval "_CLI_$_v=\"\${$_v:-}\""
@@ -89,7 +89,7 @@ ENABLE_HY2="${ENABLE_HY2:-1}"        # 是否部署 Hysteria2(默认开)。0=不
                                      #   甲骨文小机 / 已被 DDoS 清洗过的机器按文档「按机型选协议组合」走 TCP 组合时用。
                                      #   关掉后: 不写 hy2 入站、订阅与分享链接不含 HY2、不放行 UDP 端口。
 SS_UDP="${SS_UDP:-1}"                # SS2022 是否走 UDP(默认开)。0=TCP-only 稳定版:
-                                     #   订阅写 udp: false 且不放行 SS 的 UDP 端口(服务端仍监听, 客户端不走 UDP)。
+                                     #   订阅写 udp: false、服务端 network: tcp、不放行 SS 的 UDP 端口。
 ENABLE_BLOCK_BT="${ENABLE_BLOCK_BT:-1}"    # 拦截 BT/PT(默认开, 防被商家封机收滥用投诉; 0 关)
 ENABLE_BLOCK_ADS="${ENABLE_BLOCK_ADS:-1}"  # MRS 广告规则拦截(默认开; 0 关)
 KOMARI_ENDPOINT="${KOMARI_ENDPOINT:-}"  # Komari 探针面板地址(install.sh komari 用)
@@ -286,9 +286,14 @@ hydrate_legacy_runtime_state() {
   [ -n "${PUBLIC_IP:-}" ] || return 0
   NODE_ADDR="${NODE_ADDR:-$PUBLIC_IP}"
   if [ -z "${DOMAIN:-}" ] && [ -n "${SUB_HOST:-}" ] && [ "$SUB_HOST" != "$PUBLIC_IP" ]; then DOMAIN="$SUB_HOST"; fi
-  [ -n "${PANEL_PATH:-}" ] || return 0
 
-  local yaml="$WWW$SUB_PATH" panel="$WWW$PANEL_PATH" key value cli
+  # 老版本可能还没有看板页；不能因为 PANEL_PATH 为空就跳过订阅 YAML 里的端口/SNI 回填。
+  local yaml="" panel=""
+  [ -n "${SUB_PATH:-}" ] && yaml="$WWW$SUB_PATH"
+  [ -n "${PANEL_PATH:-}" ] && panel="$WWW$PANEL_PATH"
+  [ -n "$yaml" ] || [ -n "$panel" ] || return 0
+
+  local key value cli
   while IFS='=' read -r key value; do
     [ -n "$key" ] || continue
     eval "cli=\${_CLI_$key:-}"
@@ -305,8 +310,9 @@ import re
 import sys
 from pathlib import Path
 
-yaml_path, panel_path = map(Path, sys.argv[1:])
-if yaml_path.exists():
+yaml_path = Path(sys.argv[1]) if sys.argv[1] else None
+panel_path = Path(sys.argv[2]) if sys.argv[2] else None
+if yaml_path and yaml_path.exists():
     text = yaml_path.read_text(encoding="utf-8", errors="ignore")
     blocks = {}
     for m in re.finditer(r'^  - name:\s*["\']?([^"\'\n]+)["\']?\s*\n(.*?)(?=^  - name:|^proxy-groups:)', text, re.M | re.S):
@@ -324,7 +330,7 @@ if yaml_path.exists():
     for key, value in values.items():
         if value:
             print(f"{key}={value.strip()}")
-if panel_path.exists():
+if panel_path and panel_path.exists():
     text = panel_path.read_text(encoding="utf-8", errors="ignore")
     m = re.search(r"<title>(.*?)</title>", text, re.S)
     if m:
@@ -540,9 +546,21 @@ subscription_tls_enabled() {
   [ -f "$(sub_cert_file)" ] && [ -f "$(sub_key_file)" ]
 }
 
+# 证书就位不等于 nginx 已在 443 上提供服务：只读命令要按“实际已配置”生成 URL，
+# 否则用户加了证书但还没重跑 install 时，会拿到一个打不开的 https:// 链接。
+nginx_tls_serving() {
+  [ -f "$NGINX_CONF" ] && grep -qE 'listen[[:space:]]+443[[:space:]]+ssl' "$NGINX_CONF" 2>/dev/null
+}
+
 subscription_url() {
   local path="${1:-$SUB_PATH}" scheme=http
-  subscription_tls_enabled && scheme=https
+  if subscription_tls_enabled; then
+    if [ "${SUB_URL_MODE:-intended}" = served ]; then
+      nginx_tls_serving && scheme=https
+    else
+      scheme=https
+    fi
+  fi
   printf '%s://%s%s' "$scheme" "$(url_host "$SUB_HOST")" "$path"
 }
 
@@ -718,10 +736,30 @@ gen_secrets() {
   if [ -f "$SECRETS" ]; then
     log "检测到已有密钥, 复用(不破坏现有客户端)"
     load_secrets || die "密钥文件格式非法, 为保护现有节点拒绝继续: $SECRETS"
+    local regenerated=0
+    # 旧版 secrets 可能没有 HY2/AnyTLS 密码或订阅路径。缺失时不能原样写出空值，
+    # 否则 sing-box check 会失败，或者生成一个无密码入站。
+    if [ -z "${HY2_PASSWORD:-}" ]; then
+      HY2_PASSWORD="$(openssl rand -hex 16)"
+      regenerated=1
+      log "已为升级补充 Hysteria2 密码"
+    fi
+    if [ -z "${ANYTLS_PASSWORD:-}" ]; then
+      ANYTLS_PASSWORD="$(openssl rand -hex 16)"
+      regenerated=1
+      log "已为升级补充 AnyTLS 密码"
+    fi
+    if [ -z "${SUB_PATH:-}" ]; then
+      SUB_PATH="/sub-$(openssl rand -hex 8).yaml"
+      regenerated=1
+      log "已为升级补充 Clash 订阅路径"
+    fi
     if [ -z "${SS_PASSWORD:-}" ]; then   # 旧版安装无 SS2022 密钥, 升级时补一个(不影响其它节点)
       SS_PASSWORD="$(gen_ss_password)"
+      regenerated=1
       log "已为升级补充 SS2022 密钥"
     fi
+    [ "$regenerated" = 1 ] && note "升级补齐了缺失的节点凭证/订阅路径: 请重新拉取订阅；如果客户端仍用旧密码，HY2/AnyTLS 会连不上。"
     # ENABLE_OBFS=0 要能在已装机器上真的关掉 obfs。渲染只看 OBFS_PASSWORD 是否为空,
     # 而复用分支以前从不清它, 于是"装过一次就永远关不掉"(清洗敏感机想减少 UDP 特征时会踩)。
     if [ "$ENABLE_OBFS" != 1 ] && [ -n "${OBFS_PASSWORD:-}" ]; then
@@ -774,8 +812,20 @@ OBFS_PASSWORD=$OBFS_PASSWORD
 EOF
 }
 
+cert_needs_regen() {
+  [ -f "$SB_DIR/server.crt" ] && [ -f "$SB_DIR/server.key" ] || return 0
+  # 30 天内过期就重建；自签证书只用于 HY2/AnyTLS，客户端本来就 skip-cert-verify，
+  # 重建不会影响连接，但能让 doctor 的“重跑 install”提示真正成立。
+  openssl x509 -checkend $((30*86400)) -noout -in "$SB_DIR/server.crt" >/dev/null 2>&1 || return 0
+  local cn
+  cn="$(openssl x509 -noout -subject -in "$SB_DIR/server.crt" 2>/dev/null \
+        | sed -n 's/^subject=.*CN[[:space:]]*=[[:space:]]*//p' | head -n1)"
+  [ -n "$cn" ] && [ "$cn" != "$TLS_SNI" ] && return 0
+  return 1
+}
+
 gen_cert() {
-  if [ -f "$SB_DIR/server.crt" ] && [ -f "$SB_DIR/server.key" ]; then return; fi
+  if [ -f "$SB_DIR/server.crt" ] && [ -f "$SB_DIR/server.key" ] && ! cert_needs_regen; then return; fi
   log "生成自签证书 (CN=$TLS_SNI)..."
   mkdir -p "$SB_DIR"
   openssl req -x509 -nodes -newkey rsa:2048 \
@@ -789,13 +839,20 @@ gen_cert() {
 # 不这样做的话, 二次运行 install 会把 LIMIT_GB 打回 200、EXPIRE_AT 顺延成"安装日+365天"。
 merge_env_defaults() {
   [ -f "$ENVFILE" ] || return 0
-  local restoring="${1:-0}" v cli current_public="$PUBLIC_IP" current_host="$SUB_HOST" current_interface="$INTERFACE" current_node="$NODE_ADDR" current_domain="$DOMAIN"
+  local restoring="${1:-0}" v cli
+  local current_public="$PUBLIC_IP" current_host="$SUB_HOST" current_interface="$INTERFACE" current_node="$NODE_ADDR" current_domain="$DOMAIN"
+  local old_public=""
   load_node_env || die "运行参数文件格式非法, 为保护现有节点拒绝继续: $ENVFILE"
-  # 常规重装沿用原来的订阅 Host/IP 行为；只有跨机 restore 才必须保留新机探测结果，
-  # 不能让备份机器的 IP、订阅 Host 或网卡覆盖新机。
+  old_public="$PUBLIC_IP"
+  # 常规重装时，公网 IP / 网卡优先用本次探测结果：旧 env 可能是换 IP 前的机器留下的。
+  # 显式 PUBLIC_IP= / INTERFACE= 会在下面的 _CLI_ 循环里重新赢回来。
+  # 跨机 restore 则必须保留新机探测结果，不能让备份里的旧 IP/网卡覆盖。
   if [ "$restoring" = 1 ]; then
     PUBLIC_IP="$current_public"; SUB_HOST="$current_host"; INTERFACE="$current_interface"
     DOMAIN="$current_domain"; NODE_ADDR="${current_node:-$current_public}"
+  else
+    [ -n "$current_public" ] && PUBLIC_IP="$current_public"
+    [ -n "$current_interface" ] && INTERFACE="$current_interface"
   fi
   # 一次性迁移: 2026-10 基线把 HY2 入口统一到 UDP 443。旧版默认 4433 的机器在重装时
   # 自动跟到 443; 显式传 HY2_PORT=4433(或其它端口) 的用户保持自己的选择。
@@ -809,6 +866,26 @@ merge_env_defaults() {
     eval "cli=\"\${_CLI_$v:-}\""
     [ -n "$cli" ] && printf -v "$v" '%s' "$cli"  # 本次显式传的赢回来
   done
+  # PUBLIC_IP / SUB_HOST 不参与上面的循环，单独处理：显式值优先，否则从
+  # DOMAIN / 当前公网 IP 重新派生，避免改了 DOMAIN 后订阅 URL 还指向旧 IP。
+  [ -n "${_CLI_PUBLIC_IP:-}" ] && PUBLIC_IP="$_CLI_PUBLIC_IP"
+  if [ -n "${_CLI_SUB_HOST:-}" ]; then
+    SUB_HOST="$_CLI_SUB_HOST"
+  elif [ -n "${DOMAIN:-}" ]; then
+    SUB_HOST="$DOMAIN"
+  elif [ -n "$SUB_HOST" ] && [ "$SUB_HOST" != "$old_public" ]; then
+    :   # 旧值看起来是独立域名/自定义 host，保留
+  else
+    SUB_HOST="$PUBLIC_IP"
+  fi
+  # 旧 NODE_ADDR 如果就是旧公网 IP，跟随新公网 IP；域名/显式值保留。
+  if [ -n "${_CLI_NODE_ADDR:-}" ]; then
+    NODE_ADDR="$_CLI_NODE_ADDR"
+  elif [ -z "${NODE_ADDR:-}" ] \
+    || { [ -n "$old_public" ] && [ "$NODE_ADDR" = "$old_public" ]; } \
+    || { [ -z "$old_public" ] && { [[ "$NODE_ADDR" =~ ^[0-9.]+$ ]] || [[ "$NODE_ADDR" == *:* ]]; }; }; then
+    NODE_ADDR="$PUBLIC_IP"
+  fi
   log "检测到已有运行参数, 沿用(LIMIT_GB=$LIMIT_GB, EXPIRE_AT=${EXPIRE_AT:-未设})"
   return 0
 }
@@ -880,9 +957,11 @@ JSON
       { "tag": "geosite-ads", "type": "remote", "format": "binary", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs", "download_detour": "direct" },'
     fi
     if [ -n "$WARP_PRIVATE_KEY" ]; then
-      # WARP_SITES 可配置(逗号分隔的 geosite 名), 默认覆盖 OpenAI/Claude/Gemini/流媒体
-      local site tags=""
-      for site in $(printf '%s' "${WARP_SITES:-$WARP_DEFAULT_SITES}" | tr ',' ' '); do
+      # WARP_SITES 可配置(逗号分隔的 geosite 名), 默认覆盖 OpenAI/Claude/Gemini/流媒体。
+      # 只有分隔符的异常值必须回退默认，否则会生成空 rule_set，sing-box check 直接失败。
+      local site site_list="${WARP_SITES:-$WARP_DEFAULT_SITES}" tags=""
+      if [ -z "$(printf '%s' "$site_list" | tr -cd 'a-z0-9-')" ]; then site_list="$WARP_DEFAULT_SITES"; fi
+      for site in $(printf '%s' "$site_list" | tr ',' ' '); do
         site="$(printf '%s' "$site" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"   # 清洗防注入
         [ -n "$site" ] || continue
         tags="$tags\"geosite-$site\","
@@ -1760,10 +1839,20 @@ config_nginx() {
 
   # 订阅 TLS(可选): TCP 443 在 VLESS 下线后已经空出。有域名证书时让订阅 server 直接监听 443,
   # 并补一个 443 默认 server —— 未知 SNI 会命中自签证书后 444 关闭, 不暴露任何内容(黑洞)。
+  # IPv6 下 443 必须单独 listen [::]:443 ssl；只写 listen 443 ssl 只会绑 IPv4。
+  local v6_default="" v6_named="" v6_global=0
+  if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
+    v6_global=1
+    v6_default=$'\n    listen [::]:80 default_server;'
+    v6_named=$'\n    listen [::]:80;'
+  fi
   local tls_listen="" tls_default=""
   if subscription_tls_enabled; then
     tls_listen=$'\n    listen 443 ssl;\n    ssl_certificate '"$(sub_cert_file)"$';\n    ssl_certificate_key '"$(sub_key_file)"$';'
-    tls_default=$'server {\n    listen 443 ssl default_server;\n    ssl_certificate '"$SB_DIR/server.crt"$';\n    ssl_certificate_key '"$SB_DIR/server.key"$';\n    server_name _;\n    return 444;\n}\n\n'
+    [ "$v6_global" = 1 ] && tls_listen+=$'\n    listen [::]:443 ssl;'
+    tls_default=$'server {\n    listen 443 ssl default_server;'
+    [ "$v6_global" = 1 ] && tls_default+=$'\n    listen [::]:443 ssl default_server;'
+    tls_default+=$'\n    ssl_certificate '"$SB_DIR/server.crt"$';\n    ssl_certificate_key '"$SB_DIR/server.key"$';\n    server_name _;\n    return 444;\n}\n\n'
   elif [ "$SUB_TLS" = 1 ]; then
     rm -f "$tmp_header"; _rollback_nginx
     err "SUB_TLS=1 需要 DOMAIN=$( [ -n "$DOMAIN" ] && printf '%s' "$DOMAIN" || printf '<域名>' ) 且证书就位: $(sub_cert_file) / $(sub_key_file)"
@@ -1771,11 +1860,6 @@ config_nginx() {
   fi
 
   # 双 server: 默认 Host/IP 一律 404; 只有订阅域名/IP 的精确随机路径返回内容。
-  local v6_default="" v6_named=""
-  if ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-    v6_default=$'\n    listen [::]:80 default_server;'
-    v6_named=$'\n    listen [::]:80;'
-  fi
   rm -f "$NGINX_DEFAULT_SITE" "$NGINX_DEFAULT_CONF" 2>/dev/null || true
   # 看板页可选登录(nginx 真鉴权, 不是网页里的 JS 假门): 存在 map 片段时, nginx 用 \$sb_ok 校验 cookie 是否
   # 等于密码(密码只在 600 root 的 \$PANEL_MAP 里, 由 nginx master 加载, 从不下发浏览器); 不对就 302 跳登录页。
@@ -1982,7 +2066,13 @@ def main():
     elif action == "start":
         print(f"quota restored: used={used} < limit={limit_bytes}, starting sing-box",
               file=sys.stderr)
-        subprocess.run(["systemctl", "start", "sing-box"])
+        rc = subprocess.run(["systemctl", "start", "sing-box"]).returncode
+        active_after = subprocess.run(["systemctl", "is-active", "--quiet", "sing-box"]).returncode == 0
+        # start 失败(或启动后立刻退出)时不要删配额标记，否则下一轮会被当成
+        # "手动停机"，永远不会再尝试拉起。
+        if rc != 0 or not active_after:
+            print("start sing-box failed; keeping quota flag for retry", file=sys.stderr)
+            keep_flag = True
     if keep_flag:
         open(QUOTA_FLAG, "w").close()
     elif os.path.exists(QUOTA_FLAG):
@@ -2071,9 +2161,14 @@ porthop_cleanup() {
 }
 
 config_firewall() {
-  # 提示要跟着 ENABLE_HY2 / SS_UDP / 订阅 TLS 走: 关掉的协议不该再让用户去云安全组放行对应端口
-  local tcp_ports="22 80 $ANYTLS_PORT $SS_PORT" udp_ports="" udp_hint="" tcp_hint="" p
-  if subscription_tls_enabled; then tcp_ports="22 80 443 $ANYTLS_PORT $SS_PORT"; fi
+  # 提示要跟着 ENABLE_HY2 / ANYTLS_OK / SS_UDP / 订阅 TLS 走:
+  # 关掉的协议不该再让用户去云安全组放行对应端口。
+  local tcp_ports="22 80 $SS_PORT" udp_ports="" udp_hint="" tcp_hint="" p
+  [ "$ANYTLS_OK" = 1 ] && tcp_ports="22 80 $ANYTLS_PORT $SS_PORT"
+  if subscription_tls_enabled; then
+    tcp_ports="22 80 443 $SS_PORT"
+    [ "$ANYTLS_OK" = 1 ] && tcp_ports="22 80 443 $ANYTLS_PORT $SS_PORT"
+  fi
   for p in $tcp_ports; do tcp_hint="${tcp_hint:+$tcp_hint、}$p/tcp"; done
   subscription_tls_enabled && tcp_hint="$tcp_hint(443 为订阅 HTTPS)"
   [ "$SS_UDP" = 1 ] && udp_ports="$SS_PORT" && udp_hint="$SS_PORT"
@@ -2158,15 +2253,36 @@ print_summary() {
   log "自检: 把订阅 URL 导入 Clash/Mihomo, 先试 Hysteria2, 不通切 AnyTLS / SS2022。服务器端可跑: systemctl is-active sing-box nginx ; curl -I $sub_url"
 }
 
+print_pending_notes() {
+  [ "${#NOTES[@]}" -gt 0 ] || return 0
+  echo; warn "----- 提示 -----"
+  local i=1 n
+  for n in "${NOTES[@]}"; do printf '  %d) %s\n' "$i" "$n"; i=$((i+1)); done
+  NOTES=()
+}
+
+# 维护/只读命令以磁盘上的实际配置为准，不能只信 env 里的默认值或旧开关；
+# 否则老机器会被重新生成出“配置里根本没有”的 HY2/AnyTLS 节点。
+sync_protocol_flags_from_config() {
+  local cfg="$SB_DIR/config.json"
+  [ -f "$cfg" ] || return 0
+  if grep -q '"anytls-in"' "$cfg" 2>/dev/null; then ANYTLS_OK=1; else ANYTLS_OK=0; fi
+  if grep -q '"hy2-in"' "$cfg" 2>/dev/null; then ENABLE_HY2=1; else ENABLE_HY2=0; fi
+  return 0
+}
+
 do_info() {
   [ -f "$SECRETS" ] || die "未检测到安装(缺 $SECRETS)"
   load_secrets || die "密钥文件格式非法: $SECRETS"
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
+  if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
   # 优先用安装时存下的 SUB_HOST(纯读, 不崩); 老版本无此字段才回退探测且探测失败不致命
-  [ -n "${SUB_HOST:-}" ] || SOFT_DETECT=1 detect_net
+  { [ -n "${SUB_HOST:-}" ] && [ -n "${PUBLIC_IP:-}" ]; } || SOFT_DETECT=1 detect_net
+  SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
+  hydrate_legacy_runtime_state
   command -v sing-box >/dev/null 2>&1 && SB_VER="$(sing-box version 2>/dev/null | awk '/version/{print $3; exit}')"
-  [ -e "$SB_DIR/config.json" ] && grep -q anytls-in "$SB_DIR/config.json" && ANYTLS_OK=1 || ANYTLS_OK=0
-  print_summary
+  sync_protocol_flags_from_config
+  SUB_URL_MODE=served print_summary
 }
 
 do_links() {
@@ -2175,14 +2291,15 @@ do_links() {
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
   [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
   SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
-  { [ -e "$SB_DIR/config.json" ] && grep -q anytls-in "$SB_DIR/config.json"; } && ANYTLS_OK=1 || ANYTLS_OK=0
+  hydrate_legacy_runtime_state
+  sync_protocol_flags_from_config
   echo "===== 各节点分享链接(单条可粘进 v2rayN / NekoBox / Shadowrocket 等) ====="
   render_share_links
   echo
   echo "===== 订阅 URL ====="
   local clash_url b64_url
-  clash_url="$(subscription_url "$SUB_PATH")"
-  b64_url="$(subscription_url "$SUB_B64_PATH")"
+  clash_url="$(SUB_URL_MODE=served subscription_url "$SUB_PATH")"
+  b64_url="$(SUB_URL_MODE=served subscription_url "$SUB_B64_PATH")"
   printf 'Clash/Mihomo:  %s\n' "$clash_url"
   [ -n "${SUB_B64_PATH:-}" ] && printf '通用(base64):  %s\n' "$b64_url"
   echo
@@ -2210,10 +2327,10 @@ do_panel() {
   [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
   SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
   hydrate_legacy_runtime_state
-  { [ -e "$SB_DIR/config.json" ] && grep -q anytls-in "$SB_DIR/config.json"; } && ANYTLS_OK=1 || ANYTLS_OK=0
+  sync_protocol_flags_from_config
   [ -n "${PANEL_PATH:-}" ] || die "本安装无看板页, 重跑 install 升级后生成"
-  write_panel_files || die "看板渲染/校验/发布失败，已保留旧看板"
-  ok "可视化看板页: $(subscription_url "$PANEL_PATH")"
+  SUB_URL_MODE=served write_panel_files || die "看板渲染/校验/发布失败，已保留旧看板"
+  ok "可视化看板页: $(SUB_URL_MODE=served subscription_url "$PANEL_PATH")"
   echo "  浏览器打开即可看两种订阅 + 扫码导入 + 一键复制; 手机扫码最方便。"
   if [ -s "$PANEL_MAP" ]; then
     echo "  (已开密码登录: 打开会先到登录页。改密码/关闭: bash install.sh panel-pass <密码> | panel-pass off)"
@@ -2232,9 +2349,10 @@ do_panel_pass() {
   # config_nginx 需要的派生变量(单独跑该函数时补齐)
   # 同 write_env: 不捏造到期日, 留空即 expire=0("无到期"), 也避免 panel-pass 顺手把假日期写进流量头
   EXPIRE_VALUE="${EXPIRE_AT:-}"
+  [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
   SUB_HOST="${SUB_HOST:-${PUBLIC_IP:-127.0.0.1}}"
   hydrate_legacy_runtime_state
-  { [ -e "$SB_DIR/config.json" ] && grep -q anytls-in "$SB_DIR/config.json"; } && ANYTLS_OK=1 || ANYTLS_OK=0
+  sync_protocol_flags_from_config
   local login_file="$WWW${PANEL_PATH%.html}-login.html"
   local panel_file="$WWW$PANEL_PATH" state_bak nginx_was_active=0
   mkdir -p "$(dirname "$PANEL_MAP")" || die "无法创建 panel-pass 状态目录"
@@ -2283,8 +2401,9 @@ EOF
   rm -rf "$state_bak"
   ok "看板页已加密码登录(自定义登录页 + nginx 服务端校验)。"
   echo "  打开 $(subscription_url "$PANEL_PATH") 会先跳到登录页, 输入你设的密码即可。"
-  note "登录是 cookie==密码、nginx 服务端校验(密码只存 600 root 的 $PANEL_MAP, 不下发浏览器)。明文 HTTP 下 cookie 不加密(同网段可嗅探), 只挡'知道链接的人'; 要真加密走 HTTPS(CF Tunnel)。"
+  note "登录是 cookie==密码、nginx 服务端校验(密码只存 600 root 的 $PANEL_MAP, 不下发浏览器)。明文 HTTP 下 cookie 不加密(同网段可嗅探), 只挡'知道链接的人'; 要真加密请启用订阅 443 HTTPS。"
   note "无登录限速, 请用强密码。$PANEL_MAP / 登录页不随 backup 迁移, 换机后重跑 panel-pass。"
+  print_pending_notes
 }
 
 do_komari() {
@@ -2320,6 +2439,7 @@ do_admin() {
   [ -n "${SUB_HOST:-}" ] || { SOFT_DETECT=1 detect_net; SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"; }
   # token + 端口(复用已有 token, 避免每次换)
   if [ -f "$ADMIN_ENV" ]; then load_admin_env || die "管理面板状态文件格式非法: $ADMIN_ENV"; fi
+  [ -n "${_CLI_ADMIN_PORT:-}" ] && ADMIN_PORT="$_CLI_ADMIN_PORT"
   local token; token="${ADMIN_TOKEN:-$(openssl rand -hex 24)}"
   atomic_write_file "$ADMIN_ENV" 600 <<EOF || die "写入管理面板状态失败"
 ADMIN_TOKEN=$token
@@ -2366,6 +2486,7 @@ do_backup() {
   # 自定义订阅证书名存在 env 里; best-effort 读出来, 否则备份会漏掉非默认名的证书。
   if [ -f "$ENVFILE" ]; then load_node_env 2>/dev/null || warn "运行参数文件无法解析, 自定义订阅证书可能未打包"; fi
   local bf="${BACKUP_DIR:-/root}/sing-box-backup-$(date +%Y%m%d-%H%M%S).tar.gz" f files=""
+  mkdir -p "$(dirname "$bf")" || die "无法创建备份目录: $(dirname "$bf")"
   for f in "$SECRETS" "$ENVFILE" "$WARP_ENV" "$SB_DIR/server.crt" "$SB_DIR/server.key" "$(sub_cert_file)" "$(sub_key_file)"; do
     [ -f "$f" ] && files="$files $f"
   done
@@ -2489,7 +2610,12 @@ do_restore() {
   # 载入用户偏好(限额/到期/计费); 机器相关(IP/网卡/订阅host)清空让新机重新探测。
   # 状态文件只能按字面量解析，备份内的 KEY=VALUE 绝不能作为 root shell 执行。
   if [ -f "$ENVFILE" ]; then load_node_env || die "备份中的运行参数文件格式非法: $ENVFILE"; fi
+  local restored_public="${PUBLIC_IP:-}" restored_node="${NODE_ADDR:-}"
   INTERFACE=""; PUBLIC_IP=""; SUB_HOST=""
+  # NODE_ADDR 是 IP 时属于旧机器地址，必须清空让新机重探测；是域名时保留。
+  if [ -n "$restored_node" ] && { [ "$restored_node" = "$restored_public" ] || [[ "$restored_node" =~ ^[0-9.]+$ ]] || [[ "$restored_node" == *:* ]]; }; then
+    NODE_ADDR=""
+  fi
   # 旧备份里的 cf.env 不会恢复: CF-VLESS 一键路径已下线, 换机后不再重建 cloudflared。
   if [ -f "$CF_ENV" ] || [ -f "$CF_PENDING_ENV" ]; then
     note "检测到旧 CF-VLESS 状态: 该路径已下线, 不会进入订阅; 如确认不再使用可运行 'install.sh cf off' 清理。"
@@ -2524,7 +2650,11 @@ do_harden() {
   esac
   systemctl enable --now fail2ban >/dev/null 2>&1 || true
   mkdir -p "$SSHD_DROPIN_DIR"
-  local dropin="$SSHD_DROPIN_DIR/00-singbox-harden.conf"
+  local dropin="$SSHD_DROPIN_DIR/00-singbox-harden.conf" dropin_bak=""
+  if [ -f "$dropin" ]; then
+    dropin_bak="$(mktemp "$SSHD_DROPIN_DIR/.harden-bak.XXXXXX")" || die "无法备份现有 SSH drop-in"
+    cp -a "$dropin" "$dropin_bak" || { rm -f "$dropin_bak"; die "无法备份现有 SSH drop-in"; }
+  fi
   cat >"$dropin" <<'EOF'
 # sing-box-oneclick SSH 加固(文件名 00- 排最前, 覆盖 50-cloud-init 的 PasswordAuthentication yes)
 PubkeyAuthentication yes
@@ -2548,10 +2678,15 @@ EOF
   fi
   if sshd -t 2>/dev/null; then
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+    rm -f "$dropin_bak"
     ok "SSH 已加固(仅密钥、禁密码) + fail2ban 已开。"
     warn "⚠️ 现在请【另开一个新终端】用密钥登录确认能进, 再关掉当前会话! 进不去就: rm $dropin && systemctl reload sshd 回滚。"
   else
-    rm -f "$dropin"
+    if [ -n "$dropin_bak" ] && [ -f "$dropin_bak" ]; then
+      cp -a "$dropin_bak" "$dropin"; rm -f "$dropin_bak"
+    else
+      rm -f "$dropin"
+    fi
     [ -n "$bak" ] && cp -a "$bak" "$SSHD_CONFIG"   # 兜底分支改过主文件, 校验不过要一并还原
     die "sshd 配置校验(sshd -t)未过, 已回滚(drop-in + 主文件), 未改动 SSH"
   fi
@@ -2562,6 +2697,10 @@ do_status() {
   load_secrets || die "密钥文件格式非法: $SECRETS"
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
   if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
+  [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
+  SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
+  hydrate_legacy_runtime_state
+  sync_protocol_flags_from_config
   echo "===== 服务 ====="
   local s
   for s in sing-box nginx vnstat cron; do
@@ -2575,7 +2714,7 @@ do_status() {
   echo "===== 其它 ====="
   printf '  时间同步 NTPSynchronized = %s\n' "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
   [ -f "$SB_DIR/server.crt" ] && printf '  自签证书 %s\n' "$(openssl x509 -enddate -noout -in "$SB_DIR/server.crt" 2>/dev/null)"
-  printf '  订阅传输: %s\n' "$(subscription_tls_enabled && echo '443 HTTPS' || echo '80 HTTP')"
+  printf '  订阅传输: %s\n' "$(subscription_tls_enabled && nginx_tls_serving && echo '443 HTTPS' || echo '80 HTTP')"
   printf '  限额 %s GB | 计费 %s | 到期 %s\n' "${LIMIT_GB:-?}" "${COUNT_MODE:-?}" "${EXPIRE_AT:-?}"
   [ -n "$WARP_PRIVATE_KEY" ] && printf '  WARP 解锁分流: 已开 (OpenAI/Netflix/Disney 走 WARP; 关闭: install.sh warp off)\n'
   if [ -f /etc/systemd/system/singbox-admin.service ]; then
@@ -2585,7 +2724,7 @@ do_status() {
   fi
   # 同 doctor: 不带 Host 会命中默认 server 得到 404, 让健康机看起来像订阅坏了
   local probe_scheme=http; local -a probe_extra=()
-  if subscription_tls_enabled; then probe_scheme=https; probe_extra=(-k); fi
+  if subscription_tls_enabled && nginx_tls_serving; then probe_scheme=https; probe_extra=(-k); fi
   curl -s -o /dev/null "${probe_extra[@]}" -H "Host: $(url_host "$SUB_HOST")" -w "  订阅本地可达: $probe_scheme %{http_code}\n" "$probe_scheme://127.0.0.1${SUB_PATH}" 2>/dev/null || echo "  订阅本地探测失败"
   echo "  本月流量明细见: install.sh info  /  journalctl -t traffic_limit -n 20"
 }
@@ -2597,6 +2736,8 @@ do_doctor() {
   if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
   [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
   SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
+  hydrate_legacy_runtime_state
+  sync_protocol_flags_from_config
   local issues=0
   P(){ printf '  \033[32m✓\033[0m %s\n' "$1"; }
   W(){ printf '  \033[33m!\033[0m %s\n' "$1"; issues=$((issues+1)); }
@@ -2637,7 +2778,7 @@ do_doctor() {
   local p miss=0 want="$SS_PORT 80"
   [ "$ENABLE_HY2" = 1 ] && want="$HY2_PORT $want"
   [ "$ANYTLS_OK" = 1 ] && want="$ANYTLS_PORT $want"
-  subscription_tls_enabled && want="$want 443"
+  subscription_tls_enabled && nginx_tls_serving && want="$want 443"
   for p in $want; do
     ss -lntuH 2>/dev/null | grep -qE "[:.]$p\b" || { W "端口 $p 本地未监听"; miss=1; }
   done
@@ -2659,7 +2800,8 @@ do_doctor() {
   fi
   if [ -f "$(sub_cert_file)" ] && [ -f "$(sub_key_file)" ]; then
     openssl x509 -checkend $((30*86400)) -noout -in "$(sub_cert_file)" >/dev/null 2>&1 && P "订阅证书 30 天内不过期" || W "订阅证书 30 天内将过期: 续期后重跑 install"
-    subscription_tls_enabled || W "订阅证书已就位但 DOMAIN 为空: 443 HTTPS 未启用"
+    [ "$SUB_TLS" = 0 ] || [ -n "$DOMAIN" ] || W "订阅证书已就位但 DOMAIN 为空: 443 HTTPS 未启用"
+    subscription_tls_enabled && ! nginx_tls_serving && W "订阅证书已就位但 nginx 未启用 443: 重跑 install 或 set SUB_TLS=1"
   elif [ "$SUB_TLS" = 1 ]; then
     W "SUB_TLS=1 但订阅证书缺失: $(sub_cert_file) / $(sub_key_file)"
   fi
@@ -2667,13 +2809,13 @@ do_doctor() {
   # 必须带 Host: 订阅 server 绑的是 server_name $SUB_HOST, 不带 Host 会命中默认 server(return 404),
   # 于是每台完全正常的机器都会被报成"订阅本机不可达", 真故障反而被这条噪声淹没。
   local probe_scheme=http; local -a probe_extra=(-fsS)
-  if subscription_tls_enabled; then probe_scheme=https; probe_extra+=(-k); fi
+  if subscription_tls_enabled && nginx_tls_serving; then probe_scheme=https; probe_extra+=(-k); fi
   curl "${probe_extra[@]}" -o /dev/null -m 5 -H "Host: $(url_host "$SUB_HOST")" "$probe_scheme://127.0.0.1$SUB_PATH" 2>/dev/null \
     && P "订阅本机可达($probe_scheme)" \
     || F "订阅本机不可达: 看 nginx -t / $WWW 权限(若手改过 server_name, Host 不匹配也会 404)"
   if [ -n "${PUBLIC_IP:-}" ]; then
-    curl -fsS -o /dev/null -m 6 "$(subscription_url "$SUB_PATH")" 2>/dev/null && P "订阅经公网可达" \
-      || W "订阅经公网不可达(可能是 hairpin 不支持, 不一定是真问题): 用手机流量/外部网络测 $(subscription_url "$SUB_PATH")"
+    curl -fsS -o /dev/null -m 6 "$(SUB_URL_MODE=served subscription_url "$SUB_PATH")" 2>/dev/null && P "订阅经公网可达" \
+      || W "订阅经公网不可达(可能是 hairpin 不支持, 不一定是真问题): 用手机流量/外部网络测 $(SUB_URL_MODE=served subscription_url "$SUB_PATH")"
   fi
   # 9) 可选组件
   if [ -f "$CF_ENV" ]; then W "检测到旧版 CF-VLESS 状态($CF_ENV): 该路径已下线, 可运行 'install.sh cf off' 清理"; fi
@@ -2709,7 +2851,7 @@ do_set() {
   [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
   SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
   hydrate_legacy_runtime_state
-  { [ -e "$SB_DIR/config.json" ] && grep -q anytls-in "$SB_DIR/config.json"; } && ANYTLS_OK=1 || ANYTLS_OK=0
+  sync_protocol_flags_from_config
   local tx_bak=""
   local a key val iface_changed=0 nginx_render=0
   for a in "$@"; do
@@ -2774,6 +2916,7 @@ do_set() {
   [ -f "$TRAFFIC_PY" ] && { "$PY" "$TRAFFIC_PY" >/dev/null 2>&1 && ok "已刷新订阅流量头(限额/到期即时生效)" || warn "流量头刷新失败, 5 分钟后 cron 会自动重试"; }
   rm -rf "$tx_bak"
   [ "$iface_changed" = 1 ] && warn "网卡已改: 若还有旧版 HY2 端口跳跃残留, 重跑 'bash install.sh' 会一并清理。"
+  print_pending_notes
   return 0
 }
 
@@ -2782,12 +2925,31 @@ do_update() {
   log "更新 sing-box(官方脚本)..."
   curl -fsSL https://sing-box.app/install.sh | sh || die "sing-box 更新失败(网络或官方脚本异常)"
   command -v sing-box >/dev/null 2>&1 || die "sing-box 安装/更新失败"
-  ok "sing-box 版本: $(sing-box version 2>/dev/null | awk '/version/{print $3; exit}')"
-  if sing-box check -c "$SB_DIR/config.json" >/dev/null 2>&1; then
-    systemctl restart sing-box && ok "已重启 sing-box" || die "更新后 sing-box 重启失败, 看 systemctl status sing-box"
-  else
-    die "更新后配置校验未过, 未重启。请跑 sing-box check -c $SB_DIR/config.json 看详情"
+  SB_VER="$(sing-box version 2>/dev/null | awk '/version/{print $3; exit}')"
+  SB_VER="${SB_VER#v}"; SB_VER="${SB_VER%%-*}"
+
+  # 升级后必须重新渲染：旧版本没有 AnyTLS 入站，只重启二进制不会把它补上；
+  # 同时补一次缺失的旧凭证，避免重新渲染时写出空密码。
+  load_secrets || die "密钥文件格式非法: $SECRETS"
+  if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
+  # 先以磁盘配置为准继承协议开关，再按新版本覆盖 AnyTLS 可用性；
+  # 版本号解析失败时保持现状，不能误删已有节点。
+  sync_protocol_flags_from_config
+  if [ -n "$SB_VER" ]; then
+    if ver_ge "$SB_VER" 1.12.0; then ANYTLS_OK=1; else ANYTLS_OK=0; fi
   fi
+  ok "sing-box 版本: ${SB_VER:-unknown} (AnyTLS: $([ "$ANYTLS_OK" = 1 ] && echo 启用 || echo 跳过))"
+  [ -n "${PUBLIC_IP:-}" ] || detect_net
+  SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
+  hydrate_legacy_runtime_state
+  gen_secrets
+  if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
+  write_singbox_config || die "更新后重建配置失败，旧配置已回滚；看 systemctl status sing-box"
+  if [ -n "${SUB_PATH:-}" ]; then
+    write_subscription || die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
+  fi
+  ok "配置/订阅已按 sing-box ${SB_VER:-unknown} 重建"
+  print_pending_notes
 }
 
 do_restart() {
@@ -2808,9 +2970,10 @@ do_menu() {
     echo "  9) 卸载                  0) 退出"
     echo "  p) 看板页地址            s) 看板加/改登录密码"
     echo "  k) 装 Komari 探针"
-    echo "  b) 备份                  r) 恢复(迁移)"
-    echo "  h) SSH 加固(密钥登录)    w) WARP 解锁分流"
-    echo "  d) doctor 自检(常见坑)   a) 管理面板(localhost)"
+    echo "  b) 备份(同 8)            r) 恢复(迁移)"
+    echo "  c) 清理旧 CF 残留        h) SSH 加固(密钥登录)"
+    echo "  w) WARP 解锁分流         d) doctor 自检(常见坑)"
+    echo "  a) 管理面板(localhost)"
     printf '  选择: '
     read -r c || break
     # 每个动作放进 ( ) 子shell 并 || true: 这样某个动作内部 die/exit 只结束该动作,
@@ -2835,6 +2998,7 @@ do_menu() {
       k|K) printf '  KOMARI_ENDPOINT: '; read -r ke || true; printf '  KOMARI_TOKEN: '; read -r kt || true
             if [ -n "${ke:-}" ] && [ -n "${kt:-}" ]; then run_menu_action env KOMARI_ENDPOINT="$ke" KOMARI_TOKEN="$kt" bash "$0" komari; else echo "  已取消"; fi ;;
       b|B) run_menu_action do_backup ;;
+      c|C) run_menu_action with_maintenance_lock do_cf off ;;
       r|R) printf '  备份文件路径: '; read -r rf || true; [ -n "${rf:-}" ] && run_menu_action with_maintenance_lock do_restore "$rf" ;;
       h|H) run_menu_action with_maintenance_lock do_harden ;;
       w|W) run_menu_action with_maintenance_lock do_warp ;;
@@ -2874,7 +3038,7 @@ do_uninstall() {
   rm -f "$WWW"/sub-*.yaml "$WWW"/sub-b64-*.txt "$WWW"/panel-*.html 2>/dev/null || true   # 兜底: 即使 secrets 丢失也清掉含凭证的订阅/看板文件
   rm -f /var/lib/sing-box-node/quota-stopped /run/sing-box-quota-stopped 2>/dev/null || true
   rm -f "$WARP_ENV" 2>/dev/null || true   # WARP 分流状态(wgcf 二进制保留, 无害)
-  if [ -f /etc/systemd/system/singbox-admin.service ]; then   # 管理面板
+  if [ -f /etc/systemd/system/singbox-admin.service ] || [ -e "$ADMIN_PY" ] || [ -e "$ADMIN_HTML" ] || [ -e "$ADMIN_ENV" ] || [ -e "$ADMIN_INSTALL" ]; then   # 管理面板
     systemctl disable --now singbox-admin >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/singbox-admin.service "$ADMIN_PY" "$ADMIN_HTML" "$ADMIN_ENV" "$ADMIN_INSTALL" 2>/dev/null || true
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -2950,6 +3114,10 @@ EOF
   [ -f "$SECRETS" ] || die "未检测到安装(缺 $SECRETS)"
   load_secrets || die "密钥文件格式非法: $SECRETS"
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
+  [ -n "${PUBLIC_IP:-}" ] || SOFT_DETECT=1 detect_net
+  SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
+  hydrate_legacy_runtime_state
+  sync_protocol_flags_from_config
   local had=0
   if [ -f "$CF_ENV" ] || [ -f "$CF_PENDING_ENV" ]; then had=1; fi
   if ! command -v cloudflared >/dev/null 2>&1 && [ "$had" = 0 ]; then ok "没有检测到旧 CF-VLESS 状态, 无需清理"; return 0; fi
@@ -2963,16 +3131,21 @@ EOF
     warn "检测到 cloudflared 二进制但没有 cf.env(可能不是本脚本安装), 未改动其服务"
   fi
   # 订阅里已不含 CF 节点; 重生成一次确保面板/订阅与 sing-box 配置一致。
-  [ -n "${SUB_PATH:-}" ] && write_subscription || true
-  ok "旧 CF-VLESS 状态已清理(Cloudflare 后台的 Tunnel 需你自行删除)"
-  [ -n "${SUB_PATH:-}" ] && echo "  订阅已重建: $(subscription_url "$SUB_PATH")"
-  return 0
+  local sub_rc=0
+  if [ -n "${SUB_PATH:-}" ]; then
+    SUB_URL_MODE=served write_subscription || { warn "旧 CF 状态已清理，但订阅/看板重建失败；请重跑 install.sh 修复"; sub_rc=1; }
+  fi
+  if [ "$sub_rc" = 0 ]; then
+    ok "旧 CF-VLESS 状态已清理(Cloudflare 后台的 Tunnel 需你自行删除)"
+    [ -n "${SUB_PATH:-}" ] && echo "  订阅已重建: $(SUB_URL_MODE=served subscription_url "$SUB_PATH")"
+  fi
+  return "$sub_rc"
 }
 
 install_wgcf() {
   command -v wgcf >/dev/null 2>&1 && return
   log "下载 wgcf(WARP 注册工具)..."
-  local arch ver
+  local arch ver tmp
   case "$(uname -m)" in
     x86_64|amd64)  arch=amd64 ;;
     aarch64|arm64) arch=arm64 ;;
@@ -2982,10 +3155,13 @@ install_wgcf() {
   # 跟随 releases/latest 重定向拿版本号(免 API 限流), 资产名形如 wgcf_2.2.22_linux_amd64
   ver="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/ViRb3/wgcf/releases/latest 2>/dev/null | sed -E 's#.*/tag/v?##' || true)"
   [ -n "$ver" ] || die "无法获取 wgcf 最新版本号"
-  curl -fsSL -o /usr/local/bin/wgcf \
-    "https://github.com/ViRb3/wgcf/releases/download/v${ver}/wgcf_${ver}_linux_${arch}" \
-    || die "wgcf 下载失败"
-  chmod 755 /usr/local/bin/wgcf
+  tmp="$(mktemp)" || die "无法创建 wgcf 临时文件"
+  if ! curl -fsSL -o "$tmp" \
+    "https://github.com/ViRb3/wgcf/releases/download/v${ver}/wgcf_${ver}_linux_${arch}"; then
+    rm -f "$tmp"; die "wgcf 下载失败"
+  fi
+  chmod 755 "$tmp" || { rm -f "$tmp"; die "wgcf 权限设置失败"; }
+  mv -f "$tmp" /usr/local/bin/wgcf || { rm -f "$tmp"; die "wgcf 安装失败"; }
 }
 
 parse_wgcf_addresses() {
@@ -3002,7 +3178,7 @@ do_warp() {
   [ -f "$SECRETS" ] || die "请先运行安装(bash install.sh)再开 WARP 分流"
   load_secrets || die "密钥文件格式非法: $SECRETS"
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
-  { [ -e "$SB_DIR/config.json" ] && grep -q anytls-in "$SB_DIR/config.json"; } && ANYTLS_OK=1 || ANYTLS_OK=0
+  sync_protocol_flags_from_config
   detect_net
 
   # 关闭分流: 重渲染"无 WARP"配置(护栏校验); WARP_ENV 状态文件等无 WARP 配置成功落地后才删,
@@ -3073,7 +3249,7 @@ do_warp() {
   WARP_SITES="${req_sites:-${WARP_SITES:-$WARP_DEFAULT_SITES}}"
   # 落盘前清洗成安全字符集(只留 小写字母/数字/逗号/连字符), 保持状态文件可安全按字面量读取。
   WARP_SITES="$(printf '%s' "$WARP_SITES" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9,-')"
-  [ -n "$WARP_SITES" ] || WARP_SITES="$WARP_DEFAULT_SITES"
+  if [ -z "$(printf '%s' "$WARP_SITES" | tr -cd 'a-z0-9-')" ]; then WARP_SITES="$WARP_DEFAULT_SITES"; fi
 
   # 安全护栏: 渲染到临时文件 -> sing-box check 通过才替换正式 config, 失败保留原配置(节点不受影响)。
   # WARP_ENV 状态也等"校验+重启都成功"后再落盘: 否则校验失败(如 sing-box<1.12 不支持 wireguard endpoint)
@@ -3207,6 +3383,10 @@ do_install() {
   trap '_install_exit_trap' EXIT
 
   detect_net
+  # 老版本 env 可能没有端口/SNI/NODE_ADDR；先从旧订阅/看板回填，再合并已有 env。
+  # 这样 hydrate 补出的 NODE_ADDR 还会被 merge 按“新机公网 IP/域名”校正，
+  # 不会在换 IP 后被旧订阅里的旧地址反向覆盖。
+  hydrate_legacy_runtime_state
   # 必须先合并已有 env: gen_secrets 会用 SS_METHOD/ENABLE_OBFS/TLS_SNI 决定是否补密钥、
   # 是否保留混淆、生成什么 CN 的证书。放在 gen_secrets 之后会导致重装时按默认值误判
   # (例如自定义 SS_METHOD 被按 128-gcm 重新生成密钥, 随后 sing-box check 失败)。

@@ -2,7 +2,7 @@
 
 一条命令在全新 VPS 上部署 **Hysteria2 + AnyTLS + Shadowsocks-2022** 三条直连自用节点，自动生成 **Clash/Mihomo 订阅 + 通用 base64 订阅**（手动 `select` 切换、国内直连国外代理、客户端显示流量、可限流）。
 
-> **2026-10 现网口径**：直连 **VLESS/Reality** 与旧 **CF-VLESS 一键路径**均已退休（脚本仍能读取老状态并做安全清理），节点只保留 Hysteria2（**UDP 443**）/ AnyTLS（TCP 4434）/ SS2022（TCP+UDP 4435）。HY2 统一使用自动拥塞控制，不再有人工带宽与端口跳跃。
+> **2026-10 现网口径**：直连 **VLESS/Reality** 与旧 **CF-VLESS 一键路径**均已退休（脚本仍能读取老状态并做安全清理），节点只保留 Hysteria2（默认 **UDP 443**）/ AnyTLS（TCP 4434）/ SS2022（TCP+UDP 4435）。HY2 统一使用自动拥塞控制，不再有人工带宽与端口跳跃。
 >
 > 设计目标：自用、单机、直连、零交互、可迁移。脚本源于一份手写部署文档，把里面所有步骤自动化，并对**本机无法自动完成的部分给出明确说明**。
 >
@@ -19,7 +19,7 @@
 - **可视化看板页**：装完给一个 `http://<IP>/panel-xxxx.html`（启用订阅 HTTPS 后同页走 `https://域名/...`），浏览器打开看两种订阅 + 二维码 + 节点列表，一键复制、手机扫码导入；只读（服务器管理走 SSH）。
 - **Komari 探针**：`install.sh komari` 傻瓜式装 [Komari](https://github.com/komari-monitor/komari) 监控 agent（可选，与代理无关）。
 - **路由防护**：服务端默认**拦 BT/PT**（防被商家封机收滥用投诉）+ **MRS 广告规则拦截**（`ENABLE_BLOCK_BT=0` / `ENABLE_BLOCK_ADS=0` 可关）。
-- **备份迁移**：`install.sh backup` 把密钥+配置+证书打成一个包，新 VPS 上 `restore <文件>` 一条命令重建——**凭证/订阅路径不变，客户端不用换密码**（换机器只需把订阅 URL 的 IP 改成新 IP，或用域名直接重指 DNS）。
+- **备份迁移**：`install.sh backup` 把密钥+运行参数+证书打成一个包，新 VPS 上 `restore <文件>` 一条命令重建——**凭证/订阅路径不变，客户端不用换密码**（换机器只需把订阅 URL 的 IP 改成新 IP，或用域名直接重指 DNS）。
 - **SSH 加固**：`install.sh harden` 一键密钥登录+禁密码+fail2ban，强护栏防锁死（见下方第 3 节）。
 - **WARP 解锁分流**：`install.sh warp` 把 OpenAI/Claude/Gemini/Netflix/Disney+ 走 Cloudflare WARP 出口（机房 IP 被拉黑时解锁），其余直连；走 WARP 的站点用 `WARP_SITES` 可自定义；带「校验不过自动回滚」护栏，不会弄坏现有节点。
 - **订阅 443 HTTPS（可选）**：TCP 443 在 VLESS 下线后已经空出。把域名证书放到 `/etc/sing-box/sub.crt` 与 `/etc/sing-box/sub.key` 后重跑，订阅自动升级为 `https://域名/随机路径`；未知 SNI 命中 443 默认 server 后 444 关闭（黑洞）。
@@ -144,7 +144,7 @@ LIMIT_GB=500 COUNT_MODE=tx AIRPORT_NAME=JP-01 bash install.sh
 ## 管理命令
 
 ```bash
-sudo bash install.sh menu        # 交互菜单(把下面所有功能串起来, 不想记命令就用它)
+sudo bash install.sh menu        # 交互菜单(把常用功能串起来, 不想记命令就用它)
 sudo bash install.sh info        # 重新打印订阅 URL 和节点信息
 sudo bash install.sh panel       # 打印可视化看板页地址(浏览器看订阅+扫码+复制)
 sudo bash install.sh panel-pass <密码>   # 给看板页加登录(自定义登录页 + nginx 真鉴权; 关闭: panel-pass off)
@@ -152,7 +152,7 @@ sudo bash install.sh links       # 打印每个节点分享链接 + 两个订阅
 sudo bash install.sh status      # 状态体检: 服务/配置/端口/时间/证书/限额/订阅可达
 sudo bash install.sh doctor      # 一键自检常见坑: sysctl调优/防火墙+安全组/证书到期/外部可达/内存+swap+IO压力, 带修复提示
 sudo bash install.sh set LIMIT_GB=500 COUNT_MODE=tx   # 可改 LIMIT_GB/EXPIRE_AT/COUNT_MODE/INTERFACE/SUB_TLS; 其余参数带环境变量重跑 install.sh
-sudo bash install.sh backup      # 打包密钥+配置 -> /root/sing-box-backup-时间.tar.gz
+sudo bash install.sh backup      # 打包密钥+运行参数+证书 -> /root/sing-box-backup-时间.tar.gz
 sudo bash install.sh restore <文件>   # 新 VPS 上恢复；直连凭证不变
 sudo bash install.sh harden      # SSH 加固: 密钥登录+禁密码+fail2ban(必须先有授权公钥)
 sudo bash install.sh warp        # WARP 解锁分流: OpenAI/Claude/Gemini/Netflix/Disney 走 WARP(关闭: warp off)
@@ -253,7 +253,7 @@ sudo KOMARI_ENDPOINT='https://你的komari面板' KOMARI_TOKEN='节点token' bas
 4. 证书续期后重跑一次 `install.sh` 让 nginx 加载新证书（`doctor` 会检查 30 天到期）。
 
 - 临时缓解：拉完就把订阅文件删掉、只在本地保存。
-- ⚠️ **换 `SUB_PATH` 不等于换凭证**：订阅一旦被截获，里面的密码就已经泄露，换个随机路径只能挡住"别人继续拉订阅"，旧凭证照样能直连你的节点。真怀疑被截获时要**重置节点凭证**——删掉 `/etc/sing-box/node-secrets.env` 里对应的密码行后重跑 `bash install.sh`（会重新生成并重写订阅），然后让所有客户端重新拉取。
+- ⚠️ **换 `SUB_PATH` 不等于换凭证**：订阅一旦被截获，里面的密码就已经泄露，换个随机路径只能挡住"别人继续拉订阅"，旧凭证照样能直连你的节点。真怀疑被截获时要**重置节点凭证**——删掉 `/etc/sing-box/node-secrets.env` 里对应的密码行后重跑 `bash install.sh`（会重新生成并重写订阅），然后让所有客户端重新拉取。若删的是 `SUB_PATH`/`SUB_B64_PATH`/`PANEL_PATH`，路径会重新生成，需用 `install.sh info` 获取新地址。
 
 ### 3.（可选，强烈建议）SSH 加固
 VPS 最大的风险是 22 端口被爆破——一旦失守整台机器连同密钥全没。现在有一键加固：

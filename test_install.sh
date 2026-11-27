@@ -15,6 +15,8 @@ export PYTHON="$PYTHON_BIN" PYTHONUTF8=1 PYTHONIOENCODING=utf-8 MSYS2_ENV_CONV_E
 python() { "$PYTHON_BIN" "$@"; }
 fail=0
 TMP="${TMPDIR:-/tmp}"
+# Git Bash 的 tar 会把 C:/... 当成远程主机；备份/恢复测试改用 POSIX 路径。
+if command -v cygpath >/dev/null 2>&1; then TPOSIX="$(cygpath -u "$TMP")"; else TPOSIX="$TMP"; fi
 
 # 公共测试参数(导出, 供子shell source 后复用)
 export SB_DIR="$TMP/sbtest" HY2_PORT=443 ANYTLS_PORT=4434 \
@@ -457,7 +459,7 @@ printf '%s' "$PANEL" | grep -qF 'onclick="lo()"' && { echo "FAIL  未开登录�
 
 echo
 echo "=== 4g) backup 打包 ==="
-BK="$TMP/bktest"; rm -rf "$BK"; mkdir -p "$BK/sb" "$BK/out"
+BK="$TPOSIX/bktest"; rm -rf "$BK"; mkdir -p "$BK/sb" "$BK/out"
 echo 'HY2_PASSWORD=x' > "$BK/sb/secrets"; echo 'LIMIT_GB=200' > "$BK/env"; echo cert > "$BK/sb/server.crt"; echo key > "$BK/sb/server.key"
 PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
   SB_DIR="'"$BK"'/sb"; SECRETS="'"$BK"'/sb/secrets"; ENVFILE="'"$BK"'/env"; CF_ENV="'"$BK"'/sb/cf.env"; BACKUP_DIR="'"$BK"'/out"
@@ -466,7 +468,7 @@ bf="$(ls "$BK"/out/sing-box-backup-*.tar.gz 2>/dev/null | head -1)"
 if [ -n "$bf" ] && tar tzf "$bf" 2>/dev/null | grep -q 'secrets' && tar tzf "$bf" 2>/dev/null | grep -q 'server.key'; then
   echo "PASS  backup 生成 tar.gz 且含 密钥/证书/参数"; else echo "FAIL  backup"; ls -la "$BK/out" 2>/dev/null; fail=1; fi
 # 自定义订阅证书名(env 里 SUB_CERT/SUB_KEY)也必须进备份, 否则换机会丢 443 配置
-BKX="$TMP/bk-custom"; rm -rf "$BKX"; mkdir -p "$BKX/sb" "$BKX/out"
+BKX="$TPOSIX/bk-custom"; rm -rf "$BKX"; mkdir -p "$BKX/sb" "$BKX/out"
 echo 'HY2_PASSWORD=x' > "$BKX/sb/secrets"; echo 'LIMIT_GB=200' > "$BKX/env"
 echo cert > "$BKX/sb/server.crt"; echo key > "$BKX/sb/server.key"
 echo custom-cert > "$BKX/sb/custom.crt"; echo custom-key > "$BKX/sb/custom.key"
@@ -480,7 +482,7 @@ else echo "FAIL  backup 漏掉自定义订阅证书"; ls -la "$BKX/out" 2>/dev/n
 
 # restore 安全护栏: 含白名单外成员的 tar 必须在解包前被拒(防以 root 解任意 tar 覆盖系统文件)
 if command -v tar >/dev/null 2>&1; then
-  RST="$TMP/rsttest"; rm -rf "$RST"; mkdir -p "$RST"; echo evil > "$RST/evil.txt"
+  RST="$TPOSIX/rsttest"; rm -rf "$RST"; mkdir -p "$RST"; echo evil > "$RST/evil.txt"
   ( cd "$RST" && tar czf bad.tar.gz evil.txt ) 2>/dev/null
   if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; SB_DIR="'"$RST"'/sb"; do_restore "'"$RST"'/bad.tar.gz"' >/dev/null 2>&1; then
     echo "FAIL  restore 应拒绝白名单外成员(evil.txt)"; fail=1
@@ -488,7 +490,7 @@ if command -v tar >/dev/null 2>&1; then
     echo "PASS  restore 拒绝白名单外成员(解包前 die)"; fi
 
   # 合法迁移包: 只恢复密钥/参数/证书; 旧 cf.env 不属于恢复目标, 不能把已下线的 CF 状态带回新机。
-  RSP="$TMP/restore-good"; rm -rf "$RSP"; mkdir -p "$RSP/src/etc/sing-box" "$RSP/root/etc/sing-box"
+  RSP="$TPOSIX/restore-good"; rm -rf "$RSP"; mkdir -p "$RSP/src/etc/sing-box" "$RSP/root/etc/sing-box"
   cat >"$RSP/src/etc/sing-box/node-secrets.env" <<'E'
 HY2_PASSWORD=pw1
 ANYTLS_PASSWORD=pw2
@@ -518,7 +520,7 @@ E
   printf 'CUSTOM-KEY\n'  >"$RSP/src/etc/sing-box/custom.key"
   ( cd "$RSP/src" && tar czf "$RSP/good.tar.gz" etc/sing-box/node-secrets.env etc/sing-box/cf.env \
       etc/sing-box-node.env etc/sing-box/custom.crt etc/sing-box/custom.key ) 2>/dev/null
-  if RSP="$RSP" PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  if TMPDIR="$TPOSIX" RSP="$RSP" PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
     RESTORE_ROOT="$RSP/root"; SB_DIR="$RESTORE_ROOT/etc/sing-box"; SECRETS="$SB_DIR/node-secrets.env"; ENVFILE="$RESTORE_ROOT/etc/sing-box-node.env"; CF_ENV="$SB_DIR/cf.env"; CF_PENDING_ENV="$SB_DIR/cf.restore-pending.env"; WARP_ENV="$SB_DIR/warp.env"
     do_install(){ [ -z "${CF_HOSTNAME:-}" ] && [ -z "${CF_VLESS_UUID:-}" ] && [ -z "${CF_VERIFIED:-}" ]; }; do_restore "$RSP/good.tar.gz" >/dev/null 2>&1 \
     && grep -q "^HY2_PASSWORD=pw1$" "$RSP/root/etc/sing-box/node-secrets.env" \
@@ -532,7 +534,7 @@ E
 
   # 重建失败时必须恢复迁移前状态，不能把旧机备份覆盖在当前机器后半途退出。
   printf 'HY2_PASSWORD=before\n' >"$RSP/root/etc/sing-box/node-secrets.env"
-  if RSP="$RSP" PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  if TMPDIR="$TPOSIX" RSP="$RSP" PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
     RESTORE_ROOT="$RSP/root"; SB_DIR="$RESTORE_ROOT/etc/sing-box"; SECRETS="$SB_DIR/node-secrets.env"; ENVFILE="$RESTORE_ROOT/etc/sing-box-node.env"; CF_ENV="$SB_DIR/cf.env"; CF_PENDING_ENV="$SB_DIR/cf.restore-pending.env"; WARP_ENV="$SB_DIR/warp.env"
     systemctl(){ return 0; }; nginx(){ return 0; }; do_install(){ return 1; }; do_restore "$RSP/good.tar.gz"' >"$RSP/fail.out" 2>&1; then
     echo "FAIL  restore 重建失败却返回成功"; fail=1
@@ -641,6 +643,14 @@ assert rule['rule_set']==['geosite-tiktok','geosite-spotify','geosite-openai'], 
 assert [s['tag'] for s in r['rule_set']]==['geosite-tiktok','geosite-spotify','geosite-openai'], [s['tag'] for s in r['rule_set']]
 " 2>"$TMP/e"; then
   echo "PASS  WARP_SITES 自定义+清洗(去空格/大写/引号注入)"; else echo "FAIL  warp sites"; cat "$TMP/e"; fail=1; fi
+CFGWE="$(ANYTLS_OK=1 ENABLE_BLOCK_BT=0 ENABLE_BLOCK_ADS=0 WARP_PRIVATE_KEY=k WARP_ADDR_V4=172.16.0.2/32 WARP_ADDR_V6=2606::2/128 WARP_SITES=',,,' render render_singbox_config)"
+if printf '%s' "$CFGWE" | python -c "
+import json,sys
+d=json.load(sys.stdin)
+rule=[x for x in d['route']['rules'] if x.get('outbound')=='warp'][0]
+assert rule['rule_set'] and all(x.startswith('geosite-') for x in rule['rule_set']), rule['rule_set']
+" 2>"$TMP/e"; then
+  echo "PASS  WARP_SITES 只有分隔符时回退默认站点(不产生空 rule_set)"; else echo "FAIL  warp sites empty fallback"; cat "$TMP/e"; fail=1; fi
 
 echo
 echo "=== 4i) 管理面板 admin(后端 + 面板页) ==="
@@ -721,10 +731,30 @@ INTERFACE=eth-old
 SUB_HOST=203.0.113.10
 PUBLIC_IP=203.0.113.10
 ENVEOF
-out=$(unset LIMIT_GB COUNT_MODE EXPIRE_AT HY2_UP_MBPS HY2_DOWN_MBPS; PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$MENV"'"; PUBLIC_IP=198.51.100.20; SUB_HOST=198.51.100.20; INTERFACE=eth-new; merge_env_defaults 1 >/dev/null 2>&1; echo "$LIMIT_GB|$PUBLIC_IP|$SUB_HOST|$INTERFACE"' 2>/dev/null)
+out=$(unset LIMIT_GB COUNT_MODE EXPIRE_AT HY2_UP_MBPS HY2_DOWN_MBPS; PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$MENV"'"; PUBLIC_IP=198.51.100.20; SUB_HOST=198.51.100.20; INTERFACE=eth-new; unset _CLI_PUBLIC_IP; merge_env_defaults 1 >/dev/null 2>&1; echo "$LIMIT_GB|$PUBLIC_IP|$SUB_HOST|$INTERFACE"' 2>/dev/null)
 if [ "$out" = '500|198.51.100.20|198.51.100.20|eth-new' ]; then
   echo "PASS  restore 保留新机 IP/订阅 Host/网卡，同时沿用用户参数"
 else echo "FAIL  restore 网络参数被旧备份覆盖: got '$out'"; fail=1; fi
+# c2) 换 IP / 加域名时必须用显式值重新派生 SUB_HOST/NODE_ADDR，不能被旧 env 的旧 IP 覆盖。
+ME2="$TMP/merge-address.env"
+cat >"$ME2" <<'ENVEOF'
+LIMIT_GB=500
+SUB_HOST="9.9.9.9"
+PUBLIC_IP="9.9.9.9"
+DOMAIN=""
+NODE_ADDR="9.9.9.9"
+ENVEOF
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$ME2"'"; PUBLIC_IP=1.2.3.4; SUB_HOST=node.example.com; NODE_ADDR=1.2.3.4; DOMAIN=node.example.com; _CLI_PUBLIC_IP=1.2.3.4; _CLI_DOMAIN=node.example.com; _CLI_NODE_ADDR=1.2.3.4; merge_env_defaults 0 >/dev/null 2>&1; echo "$PUBLIC_IP|$SUB_HOST|$NODE_ADDR|$DOMAIN"' 2>/dev/null)
+if [ "$out" = '1.2.3.4|node.example.com|1.2.3.4|node.example.com' ]; then
+  echo "PASS  改 IP/域名后 PUBLIC_IP/SUB_HOST/NODE_ADDR 正确重新派生"
+else echo "FAIL  地址派生被旧 env 覆盖: got '$out'"; fail=1; fi
+# c3) 旧 secrets 缺 HY2/AnyTLS/SUB_PATH 时必须补齐，不能写出空密码。
+SG2="$TMP/legacy-secrets"; rm -rf "$SG2"; mkdir -p "$SG2"
+printf 'SS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\n' >"$SG2/secrets"
+PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; SB_DIR="'"$SG2"'"; SECRETS="'"$SG2"'/secrets"; gen_secrets' >/dev/null 2>&1
+if grep -qE '^HY2_PASSWORD=.+$' "$SG2/secrets" && grep -qE '^ANYTLS_PASSWORD=.+$' "$SG2/secrets" && grep -qE '^SUB_PATH=/.+$' "$SG2/secrets"; then
+  echo "PASS  旧 secrets 自动补齐 HY2/AnyTLS 密码与 SUB_PATH"
+else echo "FAIL  旧 secrets 仍写出空密码/空订阅路径"; fail=1; fi
 # d) detect_net 在纯 IPv6(ip -4 route get 失败)时不能被 set -e 静默打断, 要走到 die 提示
 #    unset PUBLIC_IP: 顶部 export 了 1.2.3.4, 不清掉 detect_net 会短路、测不到这条路径
 out=$(unset PUBLIC_IP INTERFACE; PYTHON="$PYTHON_BIN" bash -c '
@@ -740,7 +770,7 @@ esac
 # e) do_install 必须先 merge_env_defaults 再 gen_secrets: 否则自定义 SS_METHOD/TLS_SNI/ENABLE_OBFS
 #    会在“默认值”下被误判, 重装时错误重生成密钥/证书或把已关的混淆又打开。
 merge_line=$(grep -n 'merge_env_defaults "${RESTORING:-0}"' install.sh | head -1 | cut -d: -f1)
-gen_line=$(grep -n '^  gen_secrets$' install.sh | head -1 | cut -d: -f1)
+gen_line=$(grep -n '^  gen_secrets$' install.sh | tail -1 | cut -d: -f1)
 if [ -n "$merge_line" ] && [ -n "$gen_line" ] && [ "$merge_line" -lt "$gen_line" ]; then
   echo "PASS  do_install 先合并已有 env 再生成密钥(自定义 SS_METHOD/TLS_SNI 不被默认值误判)"
 else echo "FAIL  merge_env_defaults 晚于 gen_secrets ($merge_line vs $gen_line)"; fail=1; fi
@@ -1124,6 +1154,33 @@ assert m.decide_enforcement(0, 0, False, True) == ("start", False), "limit=0 应
 assert m.decide_enforcement(0, 0, False, False) == (None, False), "limit=0 不该拉起用户手动停的服务"
 PYT
 then echo "PASS  内嵌 traffic_limit.py 持久标记+手动停机状态机正确"; else echo "FAIL  traffic 状态机"; cat "$TMP/e"; fail=1; fi
+if python - "$TMP/traffic_limit.py" <<'PYT' 2>"$TMP/e"
+import importlib.util, os, sys, tempfile, types
+spec = importlib.util.spec_from_file_location("traffic_limit", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+d = tempfile.mkdtemp()
+flag = os.path.join(d, "quota-stopped")
+open(flag, "w").close()
+m.STATE_DIR = d; m.QUOTA_FLAG = flag; m.HEADER_PATH = os.path.join(d, "header")
+m.load_env = lambda *a, **k: {"LIMIT_GB": "200", "INTERFACE": "eth0", "COUNT_MODE": "tx"}
+m.current_month_used = lambda *a, **k: 0
+
+def fake_run(args, **kwargs):
+    if args and args[0] == "vnstat":
+        return types.SimpleNamespace(returncode=0, stdout='{"interfaces": []}', stderr="")
+    if args and args[0] == "systemctl":
+        if args[1] == "reload":
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if args[1] == "start":
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+        if args[1] == "is-active":
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+m.subprocess.run = fake_run
+m.main()
+assert os.path.exists(flag), "start 失败后不应删除 quota-stopped 标记"
+PYT
+then echo "PASS  traffic_limit 配额恢复失败时保留标记、下轮重试"; else echo "FAIL  traffic start 失败未保留标记"; cat "$TMP/e"; fail=1; fi
 if python - "$TMP/traffic_limit.py" <<'PYT' 2>"$TMP/e"
 import importlib.util, sys, datetime
 spec = importlib.util.spec_from_file_location("traffic_limit", sys.argv[1])
