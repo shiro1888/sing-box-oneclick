@@ -1953,9 +1953,10 @@ import datetime
 import sys
 import os
 
-ENV_PATH = "/etc/sing-box-node.env"
-HEADER_PATH = "/etc/nginx/snippets/sub_headers.conf"
-STATE_DIR = "/var/lib/sing-box-node"
+# 路径支持环境变量覆盖, 仅用于本地测试/预演; cron 正常运行时不会设置这些变量。
+ENV_PATH = os.environ.get("SINGBOX_ENV_FILE", "/etc/sing-box-node.env")
+HEADER_PATH = os.environ.get("SINGBOX_HEADER_FILE", "/etc/nginx/snippets/sub_headers.conf")
+STATE_DIR = os.environ.get("SINGBOX_STATE_DIR", "/var/lib/sing-box-node")
 QUOTA_FLAG = os.path.join(STATE_DIR, "quota-stopped")
 
 
@@ -2029,7 +2030,9 @@ def decide_enforcement(used, limit_bytes, active, flag_exists):
 
 
 def main():
-    os.makedirs(STATE_DIR, exist_ok=True)
+    dry_run = os.environ.get("TRAFFIC_DRY_RUN") == "1"   # doctor 自检用: 只算不改
+    if not dry_run:
+        os.makedirs(STATE_DIR, exist_ok=True)
     env = load_env()
     limit_bytes = int(float(env.get("LIMIT_GB", "200")) * 1024 ** 3)
     interface = env.get("INTERFACE", "eth0")
@@ -2056,12 +2059,20 @@ def main():
         with open(HEADER_PATH) as f:
             old = f.read()
     if header != old:
-        with open(HEADER_PATH, "w") as f:
-            f.write(header)
-        subprocess.run(["systemctl", "reload", "nginx"])
+        if dry_run:
+            print(f"dry-run: header would be updated (used={used}, total={limit_bytes}, expire={expire})",
+                  file=sys.stderr)
+        else:
+            with open(HEADER_PATH, "w") as f:
+                f.write(header)
+            subprocess.run(["systemctl", "reload", "nginx"])
 
     active = subprocess.run(["systemctl", "is-active", "--quiet", "sing-box"]).returncode == 0
     action, keep_flag = decide_enforcement(used, limit_bytes, active, os.path.exists(QUOTA_FLAG))
+    if dry_run:
+        if action:
+            print(f"dry-run: would {action} sing-box (used={used}, limit={limit_bytes})", file=sys.stderr)
+        return
     if action == "stop":
         # 打日志: cron 已把输出接到 logger -t traffic_limit。
         # 不打的话, 用户看到的现象是"手动 restart 后 5 分钟内又自己停",
@@ -2698,6 +2709,16 @@ EOF
   fi
 }
 
+# 服务名兼容: Debian/Ubuntu 是 vnstat/cron, RHEL 系是 vnstatd/crond。
+# 任一别名 active 就认为服务在跑, 避免 status/doctor 在 RHEL 上误报"未运行"。
+svc_active() {
+  local n
+  for n in "$@"; do
+    [ "$(systemctl is-active "$n" 2>/dev/null)" = active ] && return 0
+  done
+  return 1
+}
+
 do_status() {
   [ -f "$SECRETS" ] || die "未检测到安装(缺 $SECRETS)"
   load_secrets || die "密钥文件格式非法: $SECRETS"
@@ -2709,9 +2730,11 @@ do_status() {
   sync_protocol_flags_from_config
   echo "===== 服务 ====="
   local s
-  for s in sing-box nginx vnstat cron; do
+  for s in sing-box nginx; do
     printf '  %-12s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || echo inactive)"
   done
+  printf '  %-12s %s\n' vnstat "$(svc_active vnstat vnstatd && echo active || echo inactive)"
+  printf '  %-12s %s\n' cron "$(svc_active cron crond && echo active || echo inactive)"
   echo "===== 配置校验 ====="
   sing-box check -c "$SB_DIR/config.json" >/dev/null 2>&1 && echo "  sing-box: OK" || echo "  sing-box: FAIL (跑 sing-box check -c $SB_DIR/config.json 看详情)"
   nginx -t >/dev/null 2>&1 && echo "  nginx:    OK" || echo "  nginx:    FAIL (跑 nginx -t 看详情)"
@@ -2755,9 +2778,9 @@ do_doctor() {
   for s in sing-box nginx; do
     [ "$(systemctl is-active "$s" 2>/dev/null)" = active ] && P "$s 运行中" || F "$s 未运行: systemctl status $s"
   done
-  for s in vnstat cron; do   # 流量统计/限流依赖, 挂了降级为警告(部分系统服务名为 vnstatd/crond)
-    [ "$(systemctl is-active "$s" 2>/dev/null)" = active ] && P "$s 运行中" || W "$s 未运行(流量统计/限流依赖它): systemctl status $s"
-  done
+  # 流量统计/限流依赖, 挂了降级为警告; RHEL 系服务名是 vnstatd/crond
+  svc_active vnstat vnstatd && P "vnstat 运行中" || W "vnstat/vnstatd 未运行(流量统计/限流依赖它): systemctl status vnstat"
+  svc_active cron crond && P "cron 运行中" || W "cron/crond 未运行(限流依赖它): systemctl status cron"
   # 光看 vnstat/cron active 不够: 网卡改名/vnstat 库重置后, traffic_limit.py 会因取不到
   # $INTERFACE 数据而提前 exit, 流量头永远停在 download=0、配额停机静默失效, 而上面两条依然全绿。
   if command -v vnstat >/dev/null 2>&1 && [ -n "${INTERFACE:-}" ]; then
@@ -2768,7 +2791,9 @@ do_doctor() {
     fi
   fi
   if [ -f "$TRAFFIC_PY" ]; then
-    if "$PY" "$TRAFFIC_PY" >/dev/null 2>&1; then P "限流脚本可正常执行(流量头已刷新)"
+    # 只读试运行: 不改流量头、不 reload nginx、不停/起 sing-box。doctor 是自检命令,
+    # 超额时真跑会把节点停掉, 用户会以为是"体检把节点搞挂了"。
+    if TRAFFIC_DRY_RUN=1 "$PY" "$TRAFFIC_PY" >/dev/null 2>&1; then P "限流脚本可正常执行(只读试运行, 未改流量头/服务)"
     else W "限流脚本执行失败: 'journalctl -t traffic_limit -n 20' 看原因(多为 INTERFACE 不对或 vnstat 无数据)"; fi
   fi
   # 2) 配置校验

@@ -406,6 +406,7 @@ if printf '%s' "$LG" | python -c "import sys,html.parser;html.parser.HTMLParser(
 # panel-pass <密码>: 写 nginx map(含密码)+ 渲染登录页
 PP="$TMP/pptest"; rm -rf "$PP"; mkdir -p "$PP/www"; printf 'PANEL_PATH=/panel-x.html\n' > "$PP/secrets"
 PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  PUBLIC_IP=203.0.113.10   # 预置公网 IP: 否则 do_panel_pass 会走 detect_net 联网探测(每次最多 8s)
   SECRETS="'"$PP"'/secrets"; ENVFILE="'"$PP"'/nope"; PANEL_MAP="'"$PP"'/map.conf"; WWW="'"$PP"'/www"
   config_nginx(){ return 0; }; nginx(){ return 0; }
   do_panel_pass abcdef123' >/dev/null 2>&1
@@ -414,6 +415,7 @@ if grep -qF 'map $cookie_sbauth $sb_ok' "$PP/map.conf" 2>/dev/null && grep -qF '
 # 新认证文件已生成但 Nginx 配置失败时，map、登录页、看板必须整组恢复。
 cp "$PP/map.conf" "$PP/map.before"; cp "$PP/www/panel-x-login.html" "$PP/login.before"; cp "$PP/www/panel-x.html" "$PP/panel.before"
 if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  PUBLIC_IP=203.0.113.10
   SECRETS="'"$PP"'/secrets"; ENVFILE="'"$PP"'/nope"; PANEL_MAP="'"$PP"'/map.conf"; WWW="'"$PP"'/www"
   config_nginx(){ return 1; }; nginx(){ return 0; }; systemctl(){ return 0; }
   do_panel_pass newpass123' >/dev/null 2>&1; then
@@ -425,17 +427,20 @@ else
 fi
 # 非法字符密码应被拒
 if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  PUBLIC_IP=203.0.113.10
   SECRETS="'"$PP"'/secrets"; ENVFILE="'"$PP"'/nope"; PANEL_MAP="'"$PP"'/map2.conf"; WWW="'"$PP"'/www"
   config_nginx(){ return 0; }; nginx(){ return 0; }
   do_panel_pass "bad pass!"' >/dev/null 2>&1; then echo "FAIL  panel-pass 应拒绝非法字符密码"; fail=1; else echo "PASS  panel-pass 拒绝非法字符密码"; fi
 # 大写密码应被拒(nginx map 大小写不敏感, 限小写免白丢熵)
 if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  PUBLIC_IP=203.0.113.10
   SECRETS="'"$PP"'/secrets"; ENVFILE="'"$PP"'/nope"; PANEL_MAP="'"$PP"'/map3.conf"; WWW="'"$PP"'/www"
   config_nginx(){ return 0; }; nginx(){ return 0; }
   do_panel_pass ABCdef123' >/dev/null 2>&1; then echo "FAIL  panel-pass 应拒绝大写密码"; fail=1; else echo "PASS  panel-pass 拒绝大写密码(nginx 大小写不敏感)"; fi
 # 以 ~ 开头会被 nginx map 当正则；保留字会改变 map 语义，两者都必须拒绝。
 for badpw in '~abcdef' default hostnames volatile include; do
   if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+    PUBLIC_IP=203.0.113.10
     SECRETS="'"$PP"'/secrets"; ENVFILE="'"$PP"'/nope"; PANEL_MAP="'"$PP"'/reserved.conf"; WWW="'"$PP"'/www"
     config_nginx(){ return 0; }; nginx(){ return 0; }; do_panel_pass "'"$badpw"'"' >/dev/null 2>&1; then
     echo "FAIL  panel-pass 应拒绝 nginx map 特殊密码: $badpw"; fail=1
@@ -444,6 +449,7 @@ done
 echo "PASS  panel-pass 拒绝 ~ 正则前缀与 map 保留字"
 # panel-pass off: 删 map + 登录页
 PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  PUBLIC_IP=203.0.113.10
   SECRETS="'"$PP"'/secrets"; ENVFILE="'"$PP"'/nope"; PANEL_MAP="'"$PP"'/map.conf"; WWW="'"$PP"'/www"
   config_nginx(){ return 0; }; nginx(){ return 0; }
   do_panel_pass off' >/dev/null 2>&1
@@ -952,6 +958,16 @@ if grep -qF -- '-H "Host: $(url_host "$SUB_HOST")"' install.sh && grep -qF '127.
 # 确认 nginx 确实是"默认 server 404 + 订阅 server 绑 IPv6-safe Host"这个结构(上面结论的前提)
 if grep -q 'server_name _;' install.sh && grep -q 'server_name \$sub_server_name;' install.sh; then
   echo "PASS  nginx 双 server 结构成立(默认404 + 订阅绑 SUB_HOST)"; else echo "FAIL  nginx server 结构与预期不符"; fail=1; fi
+# 服务名兼容: Debian/Ubuntu 是 vnstat/cron, RHEL 系是 vnstatd/crond。
+# 只认一个名字会让 RHEL 机器的 status/doctor 永远显示"未运行"。
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  systemctl(){ case "${2:-}" in vnstatd|crond) printf active;; *) printf inactive;; esac; }
+  svc_active vnstat vnstatd && printf A || printf B
+  svc_active cron crond && printf C || printf D
+  svc_active network && printf E || printf F')
+if [ "$out" = "ACF" ]; then
+  echo "PASS  服务名兼容: vnstatd/crond 也判为运行中, 真没跑才报 inactive"
+else echo "FAIL  svc_active 服务名兼容异常: $out"; fail=1; fi
 
 echo
 echo "=== 4o) ENABLE_OBFS=0 能在已装机器上真正关闭 HY2 混淆 ==="
@@ -1181,6 +1197,37 @@ m.main()
 assert os.path.exists(flag), "start 失败后不应删除 quota-stopped 标记"
 PYT
 then echo "PASS  traffic_limit 配额恢复失败时保留标记、下轮重试"; else echo "FAIL  traffic start 失败未保留标记"; cat "$TMP/e"; fail=1; fi
+# doctor 用 TRAFFIC_DRY_RUN=1 只读试运行: 超额时不能真的停 sing-box, 也不能改流量头/打标记
+if python - "$TMP/traffic_limit.py" <<'PYT' 2>"$TMP/e"
+import importlib.util, os, sys, tempfile, types
+spec = importlib.util.spec_from_file_location("traffic_limit_dry", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+d = tempfile.mkdtemp()
+m.load_env = lambda *a, **k: {"LIMIT_GB": "1", "INTERFACE": "eth0", "COUNT_MODE": "tx"}
+m.current_month_used = lambda *a, **k: 5 * 1024 ** 3     # 5GB > 1GB, 正常必须停机
+m.HEADER_PATH = os.path.join(d, "header.conf")
+m.STATE_DIR = d
+m.QUOTA_FLAG = os.path.join(d, "quota-stopped")
+calls = []
+def fake_run(args, **kwargs):
+    calls.append(list(args))
+    return types.SimpleNamespace(returncode=0, stdout='{"interfaces": []}', stderr="")
+m.subprocess.run = fake_run
+os.environ["TRAFFIC_DRY_RUN"] = "1"
+m.main()
+assert not os.path.exists(m.HEADER_PATH), "dry-run 不应写流量头"
+assert not os.path.exists(m.QUOTA_FLAG), "dry-run 不应打配额标记"
+assert not any("stop" in c for c in calls), f"dry-run 不应停服务: {calls}"
+assert not any("reload" in c for c in calls), f"dry-run 不应 reload nginx: {calls}"
+# 去掉 dry-run 后同样的输入必须真的停机 + 打标记(证明上面的"没动"不是因为它啥也没干)
+os.environ.pop("TRAFFIC_DRY_RUN", None)
+calls.clear()
+m.main()
+assert os.path.exists(m.HEADER_PATH), "真实运行应写流量头"
+assert any(c[:3] == ["systemctl", "stop", "sing-box"] for c in calls), calls
+assert os.path.exists(m.QUOTA_FLAG), "超额应打配额标记"
+PYT
+then echo "PASS  doctor 限流试运行只读(不停服务/不改流量头), 真实运行仍会停机"; else echo "FAIL  TRAFFIC_DRY_RUN 未生效"; cat "$TMP/e"; fail=1; fi
 if python - "$TMP/traffic_limit.py" <<'PYT' 2>"$TMP/e"
 import importlib.util, sys, datetime
 spec = importlib.util.spec_from_file_location("traffic_limit", sys.argv[1])

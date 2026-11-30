@@ -306,7 +306,7 @@ sudo bash install.sh warp off    # 关闭, 恢复全部直连
 
 ## 排查
 
-**连不上先跑 `sudo bash install.sh doctor`**——它会一次性核对服务/配置/端口/sysctl 调优/防火墙/安全组/时间/证书/订阅内外可达，并给出每一项的修复命令。下面是手动逐项排查：
+**连不上先跑 `sudo bash install.sh doctor`**——它会一次性核对服务/配置/端口/sysctl 调优/防火墙/安全组/时间/证书/订阅内外可达，并给出每一项的修复命令。`doctor` 是只读自检：即使流量已超额，也只报告、不会停服务或改流量头。下面是手动逐项排查：
 
 ```bash
 systemctl is-active sing-box nginx vnstat        # 服务在跑?
