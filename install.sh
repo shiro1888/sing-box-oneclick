@@ -868,13 +868,19 @@ merge_env_defaults() {
   done
   # PUBLIC_IP / SUB_HOST 不参与上面的循环，单独处理：显式值优先，否则从
   # DOMAIN / 当前公网 IP 重新派生，避免改了 DOMAIN 后订阅 URL 还指向旧 IP。
+  if [ -z "${DOMAIN:-}" ] && [ -n "${SUB_HOST:-}" ] && [ -n "${PUBLIC_IP:-}" ] && [ "$SUB_HOST" != "$PUBLIC_IP" ]; then
+    DOMAIN="$SUB_HOST"   # 旧 env 只存了域名 SUB_HOST、没存 DOMAIN 时，反向补出 DOMAIN
+  fi
   [ -n "${_CLI_PUBLIC_IP:-}" ] && PUBLIC_IP="$_CLI_PUBLIC_IP"
   if [ -n "${_CLI_SUB_HOST:-}" ]; then
     SUB_HOST="$_CLI_SUB_HOST"
   elif [ -n "${DOMAIN:-}" ]; then
     SUB_HOST="$DOMAIN"
   elif [ -n "$SUB_HOST" ] && [ "$SUB_HOST" != "$old_public" ]; then
-    :   # 旧值看起来是独立域名/自定义 host，保留
+    # 旧 env 连 PUBLIC_IP 都没存时，SUB_HOST 若仍是 IP 字面量，也应跟随本次探测值。
+    if [ -z "$old_public" ] && { [[ "$SUB_HOST" =~ ^[0-9.]+$ ]] || [[ "$SUB_HOST" == *:* ]]; }; then
+      SUB_HOST="$PUBLIC_IP"
+    fi
   else
     SUB_HOST="$PUBLIC_IP"
   fi
@@ -2907,7 +2913,11 @@ do_set() {
   }
   write_env   # 用更新后的全局重写 env(SUB_HOST/PUBLIC_IP 已从 env 读到, 一并保留)
   if [ -n "${SUB_PATH:-}" ]; then
-    write_subscription || { _rollback_set; die "刷新订阅/看板失败，已恢复旧状态"; }
+    if [ "$nginx_render" = 1 ]; then
+      write_subscription || { _rollback_set; die "刷新订阅/看板失败，已恢复旧状态"; }
+    else
+      SUB_URL_MODE=served write_subscription || { _rollback_set; die "刷新订阅/看板失败，已恢复旧状态"; }
+    fi
   fi
   # SUB_TLS 会改变订阅 URL 的 scheme 与 nginx 监听, 必须重新落 nginx 配置。
   if [ "$nginx_render" = 1 ]; then
@@ -2946,7 +2956,7 @@ do_update() {
   if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
   write_singbox_config || die "更新后重建配置失败，旧配置已回滚；看 systemctl status sing-box"
   if [ -n "${SUB_PATH:-}" ]; then
-    write_subscription || die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
+    SUB_URL_MODE=served write_subscription || die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
   fi
   ok "配置/订阅已按 sing-box ${SB_VER:-unknown} 重建"
   print_pending_notes
