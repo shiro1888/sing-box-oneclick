@@ -1498,5 +1498,32 @@ D="HTTPS 订阅时 SS 抢 443 被拒";     bad_case SUB_TLS="auto" DOMAIN="node.
 rm -f "$SB_DIR/sub.crt" "$SB_DIR/sub.key"
 
 echo
-if [ "$fail" = 0 ]; then echo "==== ALL TESTS PASS ===="; else echo "==== SOME TESTS FAILED ===="; fi
+# 测试会往 $TMP 写二十多个临时目录/文件。全部通过时把它们清掉, 免得每跑一次就
+# 在 /tmp 里积一堆 sbtest/migrate/install-tx…; 有失败则保留现场便于排查。
+cleanup_tmp() {
+  local p
+  for p in \
+    "$TMP/sbtest" "$TMP/migrate" "$TMP/sub-atomic" "$TMP/publish-tx" \
+    "$TMP/setd" "$TMP/set-preserve" "$TMP/pptest" "$TMP/ap2" "$TMP/aptest" \
+    "$TMP/bktest" "$TMP/bk-custom" "$TMP/rsttest" "$TMP/restore-good" \
+    "$TMP/install-tx" "$TMP/wsctest" "$TMP/state-load" "$TMP/state-prop" \
+    "$TMP/secrets-order" "$TMP/cert-persist" "$TMP/update-state" "$TMP/maint-lock" \
+    "$TMP/obfs" "$TMP/harden" "$TMP/merge-ip" "$TMP/obfs-render" "$TMP/nginx-tls" \
+    "$TMP/warp-off" "$TMP/cert-cn" "$TMP/harden-opts" "$TMP/__pycache__" \
+    "$TMP/e" "$TMP/hdr.txt" "$TMP/traffic_limit.py" "$TMP/sub.yaml" "$TMP/sub2.yaml" \
+    "$TMP/mergeenv.env" "$TMP/merge-address.env"; do
+    rm -rf "$p" 2>/dev/null || true
+  done
+  rm -f ./_sbadmin_test.py 2>/dev/null || true
+  rm -rf ./__pycache__ 2>/dev/null || true
+}
+
+if [ "$fail" = 0 ]; then
+  echo "==== ALL TESTS PASS ===="
+  cleanup_tmp
+  echo "临时产物已清理($TMP); 有失败时会保留现场便于排查"
+else
+  echo "==== SOME TESTS FAILED ===="
+  echo "临时产物保留在 $TMP 便于排查"
+fi
 exit $fail
