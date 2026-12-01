@@ -19,10 +19,10 @@
 - **可视化看板页**：装完给一个 `http://<IP>/panel-xxxx.html`（启用订阅 HTTPS 后同页走 `https://域名/...`），浏览器打开看两种订阅 + 二维码 + 节点列表，一键复制、手机扫码导入；只读（服务器管理走 SSH）。
 - **Komari 探针**：`install.sh komari` 傻瓜式装 [Komari](https://github.com/komari-monitor/komari) 监控 agent（可选，与代理无关）。
 - **路由防护**：服务端默认**拦 BT/PT**（防被商家封机收滥用投诉）+ **MRS 广告规则拦截**（`ENABLE_BLOCK_BT=0` / `ENABLE_BLOCK_ADS=0` 可关）。
-- **备份迁移**：`install.sh backup` 把密钥+运行参数+证书打成一个包，新 VPS 上 `restore <文件>` 一条命令重建——**凭证/订阅路径不变，客户端不用换密码**（换机器只需把订阅 URL 的 IP 改成新 IP，或用域名直接重指 DNS）。
+- **备份迁移**：`install.sh backup` 把密钥+运行参数+证书打成一个包，新 VPS 上 `restore <文件>` 一条命令重建——**凭证/订阅路径不变，客户端不用换密码**（换机器只需把订阅 URL 的 IP 改成新 IP，或用域名直接重指 DNS）。注意 `restore` 的语义是「恢复到备份时点」：备份里没带的附属状态（如 `warp.env`、订阅证书）会被**删除**，执行前脚本会先列出将被删的文件。
 - **SSH 加固**：`install.sh harden` 一键密钥登录+禁密码+fail2ban，强护栏防锁死（见下方第 3 节）。
 - **WARP 解锁分流**：`install.sh warp` 把 OpenAI/Claude/Gemini/Netflix/Disney+ 走 Cloudflare WARP 出口（机房 IP 被拉黑时解锁），其余直连；走 WARP 的站点用 `WARP_SITES` 可自定义；带「校验不过自动回滚」护栏，不会弄坏现有节点。
-- **订阅 443 HTTPS（可选）**：TCP 443 在 VLESS 下线后已经空出。把域名证书放到 `/etc/sing-box/sub.crt` 与 `/etc/sing-box/sub.key` 后重跑，订阅自动升级为 `https://域名/随机路径`；未知 SNI 命中 443 默认 server 后 444 关闭（黑洞）。
+- **订阅 443 HTTPS（可选）**：TCP 443 在 VLESS 下线后已经空出。把域名证书放到 `/etc/sing-box/sub.crt` 与 `/etc/sing-box/sub.key` 后重跑，订阅自动升级为 `https://域名/随机路径`，并且 **80 上的订阅/看板路径会自动 308 跳转到 https**（不再明文下发凭证）；未知 SNI 命中 443 默认 server 后 444 关闭（黑洞）。
 - **不需要域名**：默认用公网 IP 提供订阅（也支持你自带域名）。
 - **自动随机化**：随机订阅路径、随机密码，旧路径与首页返回 404。
 - **流量统计/限流**：vnstat + 定时任务，订阅头显示已用/额度/到期；超额自动停、月初自动恢复；**默认按出站(tx)计费**（匹配多数商家；代理 rx≈tx，rx+tx 会翻倍误算）；手动停机不会被定时任务拉起。
@@ -110,7 +110,9 @@ LIMIT_GB=500 COUNT_MODE=tx AIRPORT_NAME=JP-01 bash install.sh
 
 > 重装保参数：二次运行 `install.sh` 会沿用 `/etc/sing-box-node.env` 里已有的 `LIMIT_GB`/`EXPIRE_AT`/`COUNT_MODE` 等；本次显式传入的环境变量仍然优先。所以升级重跑不会把你 `set` 过的配置打回默认值。
 >
-> 状态兼容：端口、SNI、节点地址、机场名、协议开关等现已完整持久化。升级老版本时若 env 缺这些键，脚本会从已有订阅/看板回填后再重写，避免单独运行 `set`/`panel` 时用默认值覆盖真实节点参数。
+> 状态兼容：端口、SNI、节点地址、机场名、协议开关、`ENABLE_BBR`/`ENABLE_UFW` 等现已完整持久化。升级老版本时若 env 缺这些键，脚本会从已有订阅/看板回填后再重写，避免单独运行 `set`/`panel` 时用默认值覆盖真实节点参数。
+>
+> 换 IP 重装：脚本以本次探测到的公网 IP 为准，会同步修正 `PUBLIC_IP`/`SUB_HOST`/`NODE_ADDR`（旧的 IP 型值不会把订阅钉在旧地址上）；显式传入 `PUBLIC_IP=` / `SUB_HOST=` / `NODE_ADDR=` 仍然优先。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -127,8 +129,8 @@ LIMIT_GB=500 COUNT_MODE=tx AIRPORT_NAME=JP-01 bash install.sh
 | `SUB_TLS` | `auto` | 订阅传输：`auto`=有 `DOMAIN` 且证书就位就走 443 HTTPS；`1`=强制（缺证书报错）；`0`=只用 80 HTTP |
 | `ENABLE_HY2` | `1` | 是否部署 **Hysteria2**。`0` = 不装：不写 hy2 入站、订阅与分享链接不含 HY2、不放行其 UDP 端口。甲骨文小机、或被 DDoS 清洗过的机器走 TCP 组合时用（见下方「按机型选协议组合」） |
 | `SS_UDP` | `1` | SS2022 是否走 UDP。`0` = TCP-only 稳定版：订阅写 `udp: false`、服务端 `network: tcp`、不放行 SS 的 UDP 端口 |
-| `ENABLE_BBR` | `1` | 开启 BBR（纯 sysctl，安全） |
-| `ENABLE_UFW` | `0` | 自动配置并**启用** ufw（默认关，避免把自己 SSH 关在外面） |
+| `ENABLE_BBR` | `1` | 开启 BBR（纯 sysctl，安全）。**会持久化到 env**，关过一次后重装不会自己又打开 |
+| `ENABLE_UFW` | `0` | 自动配置并**启用** ufw（默认关，避免把自己 SSH 关在外面）。同样持久化 |
 | `ENABLE_OBFS` | `1` | HY2 **salamander 混淆**，让 Hysteria2 不像 QUIC（默认开，抗 QUIC 整体识别/限速；`0` 关） |
 | `ENABLE_BLOCK_BT` | `1` | **拦截 BT/PT**（默认开）。很多商家封 BT，挂了会收滥用投诉甚至停机；`0` 关 |
 | `ENABLE_BLOCK_ADS` | `1` | **广告规则拦截**（默认开，MRS `category-ads-all`）；`0` 关 |
@@ -249,7 +251,9 @@ sudo KOMARI_ENDPOINT='https://你的komari面板' KOMARI_TOKEN='节点token' bas
    /etc/sing-box/sub.key
    ```
    也可以用 `SUB_CERT=/etc/sing-box/其它名.crt SUB_KEY=/etc/sing-box/其它名.key` 指定同目录下的其它文件名（限制在该目录内，才能随 `backup` 一起迁移）。
-3. 重跑 `sudo bash install.sh`（或 `install.sh set SUB_TLS=1`）。脚本检测到 `DOMAIN` + 证书就自动给订阅 server 加 `listen 443 ssl`，订阅 URL 变成 `https://node.example.com/随机路径`；443 默认 server 对未知 SNI 直接 444 关闭，不暴露任何内容。
+3. 重跑 `sudo bash install.sh`（或 `install.sh set SUB_TLS=1`）。脚本检测到 `DOMAIN` + 证书就自动给订阅 server 加 `listen 443 ssl`，订阅 URL 变成 `https://node.example.com/随机路径`；**同时 80 上的订阅/看板路径会 308 跳转到 https**，明文入口不再下发凭证。443 默认 server 对未知 SNI 直接 444 关闭，不暴露任何内容。
+
+> 跳转只作用于那几个随机路径（订阅 YAML / 通用订阅 / 看板 / 登录页），首页与未知路径仍是 404。用 `SUB_TLS=0` 或不配域名时不会插入跳转，纯 HTTP 部署行为不变。
 4. 证书续期后重跑一次 `install.sh` 让 nginx 加载新证书（`doctor` 会检查 30 天到期）。
 
 - 临时缓解：拉完就把订阅文件删掉、只在本地保存。
@@ -331,7 +335,7 @@ timedatectl                                      # 时间同步?(TLS 握手对�
 一键脚本图省事，但有几个取舍你应当知情：
 
 - **供应链信任**：本脚本以 root 运行，且内部用 `curl -fsSL https://sing-box.app/install.sh | sh` 安装 sing-box——没有固定版本、没有签名/SHA256 校验。一旦该域名/CDN 被劫持，攻击者可在你机器上以 root 执行任意代码。在意的话：先把本脚本和 sing-box 安装脚本读一遍，或改用发行版包 / 手动下载校验 release 的 SHA256 后再装。
-- **订阅明文凭证**：两份订阅（Clash YAML 与通用 base64）默认走明文 HTTP、都含全部节点凭证，base64 只是编码不是加密；链路可被嗅探则节点失守。详见上方「2. 域名 + HTTPS 订阅」，不可信网络务必上 HTTPS。
+- **订阅明文凭证**：两份订阅（Clash YAML 与通用 base64）默认走明文 HTTP、都含全部节点凭证，base64 只是编码不是加密；链路可被嗅探则节点失守。详见上方「2. 域名 + HTTPS 订阅」，不可信网络务必上 HTTPS。启用 443 后脚本会自动把 80 上的订阅/看板路径 308 跳到 https。
 - **HY2 / AnyTLS 用自签证书 + `skip-cert-verify: true`**：等于客户端不校验服务端身份，能做在途 MITM 的攻击者可冒充节点、解密/篡改流量且客户端不报警。这是自签方案的固有代价；要抗 MITM 需给节点换成真实证书并去掉 `skip-cert-verify`（本脚本默认不折腾节点证书）。
 - **文件权限**：密钥、私钥、`config.json`、`*-secrets.env`、运行参数 env 均为 600，`/etc/sing-box` 目录 700，脚本运行期 `umask 077`（创建瞬间即限权）。订阅文件为 644（nginx 需要读）——同机若有不可信的本地用户，注意它可读。
 - **防火墙不自动启用**：`ENABLE_UFW` 默认 0，避免把你的 SSH 关在门外；显式开启时脚本会先确认放行 22 再 enable。

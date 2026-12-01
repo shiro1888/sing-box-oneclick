@@ -1143,6 +1143,217 @@ else
 fi
 
 echo
+echo "=== 4t) 状态文件失败必须传播(不再静默续跑) ==="
+# load_secrets/load_node_env 的末尾赋值曾把 load_state_file 的返回码改成 0,
+# 导致 12 处 `load_* || die "…为保护现有节点拒绝继续"` 全是死代码:
+# 半截读取的凭证会被 gen_secrets 当成"缺失"重新生成并写回, 订阅路径/密码静默换新。
+SP="$TMP/state-prop"; rm -rf "$SP"; mkdir -p "$SP"
+printf 'HY2_PASSWORD=pw1\nSS_PASSWORD="@bad@"\nSUB_PATH=/sub-real.yaml\n' > "$SP/secrets-bad"
+printf 'HY2_PASSWORD=pw1\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\nSUB_PATH=/sub-real.yaml\n' > "$SP/secrets-ok"
+printf 'LIMIT_GB=200\nENABLE_HY2=yes\n' > "$SP/env-bad"
+printf 'LIMIT_GB=200\nENABLE_HY2=1\n' > "$SP/env-ok"
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; SECRETS="'"$SP"'/secrets-bad"; load_secrets' >/dev/null 2>&1; then
+  echo "FAIL  load_secrets 遇非法值仍返回 0(护栏失效)"; fail=1
+else echo "PASS  load_secrets 非法值时返回非 0"; fi
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$SP"'/env-bad"; load_node_env' >/dev/null 2>&1; then
+  echo "FAIL  load_node_env 遇非法值仍返回 0(护栏失效)"; fail=1
+else echo "PASS  load_node_env 非法值时返回非 0"; fi
+# 合法文件仍必须正常读取(不能为了传播返回码把正常路径也判成失败)
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  SECRETS="'"$SP"'/secrets-ok"; ENVFILE="'"$SP"'/env-ok"
+  load_secrets && load_node_env && printf "%s|%s|%s" "$HY2_PASSWORD" "$LIMIT_GB" "$ENABLE_HY2"' 2>/dev/null)
+if [ "$out" = "pw1|200|1" ]; then echo "PASS  合法状态文件仍能正常读取(返回 0)"; else echo "FAIL  合法状态文件读取异常: $out"; fail=1; fi
+# 非法 secrets 时 gen_secrets 必须失败退出, 且不得改写文件(否则订阅路径/密码被静默换掉)
+cp "$SP/secrets-bad" "$SP/secrets-bad.before"
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; SB_DIR="'"$SP"'"; SECRETS="'"$SP"'/secrets-bad"; gen_secrets' >/dev/null 2>&1; then
+  echo "FAIL  非法 secrets 时 gen_secrets 仍返回成功"; fail=1
+elif cmp -s "$SP/secrets-bad.before" "$SP/secrets-bad"; then
+  echo "PASS  非法 secrets 时 gen_secrets 失败且不改写文件"
+else
+  echo "FAIL  非法 secrets 时文件仍被改写(凭证/订阅路径被静默轮换)"; fail=1
+fi
+# ENABLE_BBR/ENABLE_UFW 必须能持久化并读回(否则关过一次 BBR, 重装又会被打开)
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  ENVFILE="'"$SP"'/env-bbr"; SB_DIR="'"$SP"'"
+  PUBLIC_IP=1.2.3.4; SUB_HOST=1.2.3.4; NODE_ADDR=1.2.3.4; INTERFACE=eth0; EXPIRE_VALUE=""
+  ENABLE_BBR=0; ENABLE_UFW=1
+  write_env >/dev/null 2>&1
+  ENABLE_BBR=""; ENABLE_UFW=""
+  load_node_env >/dev/null 2>&1
+  printf "%s|%s" "$ENABLE_BBR" "$ENABLE_UFW"' 2>/dev/null)
+if [ "$out" = "0|1" ]; then echo "PASS  ENABLE_BBR/ENABLE_UFW 写入 env 并可读回"; else echo "FAIL  ENABLE_BBR/ENABLE_UFW 未持久化: $out"; fail=1; fi
+# 用户按 README 手动往 env 里加这两个键时不能被判成"未识别键"
+printf 'LIMIT_GB=200\nENABLE_BBR=1\nENABLE_UFW=0\n' > "$SP/env-manual"
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$SP"'/env-manual"; load_node_env' >/dev/null 2>&1; then
+  echo "PASS  env 里手动写 ENABLE_BBR/ENABLE_UFW 不再报未识别键"
+else echo "FAIL  env 里手动写 ENABLE_BBR/ENABLE_UFW 被判非法"; fail=1; fi
+rm -rf "$SP"
+
+echo
+echo "=== 4u) 换 IP / 域名回填不再把旧 IP 当域名 ==="
+# 旧 env 的 SUB_HOST 是"旧 IP", 它同样满足 SUB_HOST != PUBLIC_IP。
+# 若当域名升格成 DOMAIN, SUB_HOST 会被 elif 分支钉死在旧 IP, 订阅 URL 从此拉不到
+# (节点 server: 已换成新 IP), 是最难排查的半坏状态。
+MT="$TMP/merge-ip"; rm -rf "$MT"; mkdir -p "$MT"
+printf 'LIMIT_GB=200\nSUB_HOST="203.0.113.10"\nPUBLIC_IP="203.0.113.10"\nDOMAIN=""\nNODE_ADDR="203.0.113.10"\nINTERFACE=eth0\n' > "$MT/env"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  ENVFILE="'"$MT"'/env"
+  PUBLIC_IP=198.51.100.20; SUB_HOST=198.51.100.20; INTERFACE=eth1; NODE_ADDR=198.51.100.20
+  unset _CLI_PUBLIC_IP _CLI_SUB_HOST _CLI_NODE_ADDR _CLI_DOMAIN _CLI_INTERFACE
+  merge_env_defaults >/dev/null 2>&1
+  printf "%s|%s|%s|%s" "$PUBLIC_IP" "$SUB_HOST" "$DOMAIN" "$NODE_ADDR"' 2>/dev/null)
+if [ "$out" = "198.51.100.20|198.51.100.20||198.51.100.20" ]; then
+  echo "PASS  换 IP 后 SUB_HOST/NODE_ADDR 跟随新 IP, DOMAIN 不被旧 IP 污染"
+else echo "FAIL  换 IP 后地址派生错误: got '$out'"; fail=1; fi
+# 纯 IPv6 机同样: 旧 SUB_HOST 是 IPv6 字面量, 不能被当成域名
+printf 'LIMIT_GB=200\nSUB_HOST="2001:db8::1"\nPUBLIC_IP="2001:db8::1"\nDOMAIN=""\nNODE_ADDR="2001:db8::1"\n' > "$MT/env6"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  ENVFILE="'"$MT"'/env6"
+  PUBLIC_IP=2001:db8::99; SUB_HOST=2001:db8::99; NODE_ADDR=2001:db8::99
+  unset _CLI_PUBLIC_IP _CLI_SUB_HOST _CLI_NODE_ADDR _CLI_DOMAIN
+  merge_env_defaults >/dev/null 2>&1
+  printf "%s|%s|%s" "$SUB_HOST" "$DOMAIN" "$NODE_ADDR"' 2>/dev/null)
+if [ "$out" = "2001:db8::99||2001:db8::99" ]; then
+  echo "PASS  IPv6 机换 IP 后地址正确跟随, DOMAIN 不被 v6 字面量污染"
+else echo "FAIL  IPv6 换 IP 地址派生错误: got '$out'"; fail=1; fi
+# 但真正的域名仍然要被反向回填成 DOMAIN(修复不能把功能一起改掉)
+printf 'LIMIT_GB=200\nSUB_HOST="node.example.com"\nPUBLIC_IP="203.0.113.10"\nDOMAIN=""\n' > "$MT/envd"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  ENVFILE="'"$MT"'/envd"; PUBLIC_IP=198.51.100.20; SUB_HOST=198.51.100.20
+  unset _CLI_PUBLIC_IP _CLI_SUB_HOST _CLI_DOMAIN
+  merge_env_defaults >/dev/null 2>&1
+  printf "%s|%s" "$SUB_HOST" "$DOMAIN"' 2>/dev/null)
+if [ "$out" = "node.example.com|node.example.com" ]; then
+  echo "PASS  旧 env 只存域名的场景仍能反向补出 DOMAIN"
+else echo "FAIL  域名反向回填被误伤: got '$out'"; fail=1; fi
+rm -rf "$MT"
+
+echo
+echo "=== 4v) ENABLE_OBFS=0 时渲染不再复活混淆 ==="
+# 渲染只看 OBFS_PASSWORD 是否为空, 而 do_warp/do_update 这类不经过 gen_secrets 的重渲染
+# 会带着 secrets 里的旧密码, 把服务端混淆悄悄打开(客户端订阅里没有 -> 节点连不上)。
+OB2="$TMP/obfs-render"; rm -rf "$OB2"; mkdir -p "$OB2"
+printf 'HY2_PASSWORD=pw1\nANYTLS_PASSWORD=pw2\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\nOBFS_PASSWORD=abc123\nSUB_PATH=/s.yaml\n' > "$OB2/secrets"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  SB_DIR="'"$OB2"'"; SECRETS="'"$OB2"'/secrets"
+  PUBLIC_IP=1.2.3.4; NODE_ADDR=1.2.3.4; SS_METHOD=2022-blake3-aes-128-gcm; ANYTLS_OK=1
+  ENABLE_OBFS=0; ENABLE_HY2=1
+  load_secrets >/dev/null 2>&1
+  printf "cfg=%s sub=%s lnk=%s" \
+    "$(render_singbox_config | grep -c salamander)" \
+    "$(render_subscription_yaml | grep -c obfs)" \
+    "$(render_share_links | grep -c obfs)"' 2>/dev/null)
+if [ "$out" = "cfg=0 sub=0 lnk=0" ]; then
+  echo "PASS  ENABLE_OBFS=0 时 config/订阅/分享链接都不含 obfs"
+else echo "FAIL  ENABLE_OBFS=0 仍渲染出混淆: $out"; fail=1; fi
+# 默认(ENABLE_OBFS=1)必须照常写 obfs, 不能把开关改成"永远关"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  SB_DIR="'"$OB2"'"; SECRETS="'"$OB2"'/secrets"
+  PUBLIC_IP=1.2.3.4; NODE_ADDR=1.2.3.4; SS_METHOD=2022-blake3-aes-128-gcm; ANYTLS_OK=1
+  ENABLE_OBFS=1; ENABLE_HY2=1
+  load_secrets >/dev/null 2>&1
+  printf "cfg=%s sub=%s lnk=%s" \
+    "$(render_singbox_config | grep -c salamander)" \
+    "$(render_subscription_yaml | grep -c obfs)" \
+    "$(render_share_links | grep -c obfs)"' 2>/dev/null)
+if [ "$out" = "cfg=1 sub=2 lnk=1" ]; then
+  echo "PASS  ENABLE_OBFS=1 时混淆仍正常渲染(开关双向生效)"
+else echo "FAIL  ENABLE_OBFS=1 渲染异常: $out"; fail=1; fi
+rm -rf "$OB2"
+
+echo
+echo "=== 4w) 启用 443 HTTPS 后 80 强制跳转(不再明文下发凭证) ==="
+NT="$TMP/nginx-tls"; rm -rf "$NT"; mkdir -p "$NT/sb" "$NT/www" "$NT/nginx/snippets" "$NT/nginx/conf.d"
+: > "$NT/sb/server.crt"; : > "$NT/sb/server.key"; : > "$NT/sb/sub.crt"; : > "$NT/sb/sub.key"
+printf 'events{}\nhttp {\n}\n' > "$NT/nginx/nginx.conf"
+gen_nginx_conf() {
+  PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+    SB_DIR="'"$NT"'/sb"; WWW="'"$NT"'/www"
+    NGINX_SNIPPET="'"$NT"'/nginx/snippets/s.conf"; NGINX_CONF="'"$NT"'/nginx/conf.d/00-sub.conf"
+    NGINX_MAIN="'"$NT"'/nginx/nginx.conf"; NGINX_DEFAULT_SITE="'"$NT"'/nginx/nosite"
+    NGINX_DEFAULT_CONF="'"$NT"'/nginx/nodefault"; PANEL_MAP="'"$NT"'/nomap"
+    SUB_PATH=/sub.yaml; SUB_B64_PATH=/b.txt; PANEL_PATH=/p.html; EXPIRE_VALUE=""; LIMIT_GB=200
+    ANYTLS_OK=1; ENABLE_HY2=1; '"$1"'
+    nginx(){ return 0; }; systemctl(){ return 0; }; config_nginx >/dev/null 2>&1'
+}
+gen_nginx_conf 'DOMAIN=node.example.com; SUB_HOST=node.example.com; SUB_TLS=auto; ip(){ return 1; }'
+if grep -q 'return 308 https://\$host\$request_uri' "$NT/nginx/conf.d/00-sub.conf"; then
+  echo "PASS  启用 443 时订阅/看板 location 注入 80->443 强制跳转"
+else echo "FAIL  启用 443 后 80 仍明文下发订阅"; fail=1; fi
+if [ "$(grep -c 'return 308' "$NT/nginx/conf.d/00-sub.conf")" = 3 ]; then
+  echo "PASS  跳转覆盖 Clash/通用/看板三个 location"
+else echo "FAIL  跳转未覆盖全部敏感 location: $(grep -c 'return 308' "$NT/nginx/conf.d/00-sub.conf") 处"; fail=1; fi
+gen_nginx_conf 'DOMAIN=""; SUB_HOST=1.2.3.4; SUB_TLS=0; ip(){ return 1; }'
+if grep -q 'return 308' "$NT/nginx/conf.d/00-sub.conf"; then
+  echo "FAIL  纯 HTTP 部署不应出现 308 跳转(会把用户跳到一个不存在的 https)"; fail=1
+else echo "PASS  未启用 443 时不注入跳转(纯 HTTP 部署行为不变)"; fi
+rm -rf "$NT"
+
+echo
+echo "=== 4x) 应急命令不被无关依赖卡住 + 证书/公钥判定修正 ==="
+# warp off 是出问题时的应急动作, 完全不需要公网 IP。以前 detect_net 在 off 分支之前,
+# API 探测失败的机器连"关掉分流"都做不到(直接 die 在"无法探测公网 IP")。
+WT2="$TMP/warp-off"; rm -rf "$WT2"; mkdir -p "$WT2"
+printf 'HY2_PASSWORD=pw1\nANYTLS_PASSWORD=pw2\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\nSUB_PATH=/s.yaml\n' > "$WT2/secrets"
+printf 'LIMIT_GB=200\nINTERFACE=eth0\nCOUNT_MODE=tx\nSUB_HOST=1.2.3.4\nPUBLIC_IP=1.2.3.4\nNODE_ADDR=1.2.3.4\n' > "$WT2/env"
+printf 'WARP_PRIVATE_KEY=a2V5\nWARP_ADDR_V4=172.16.0.2/32\nWARP_ADDR_V6=2606::2/128\nWARP_SITES=openai\n' > "$WT2/warp.env"
+printf '{"inbounds":[{"tag":"ss-in"}],"outbounds":[{"type":"direct","tag":"direct"}]}' > "$WT2/config.json"
+rc=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+  SB_DIR="'"$WT2"'"; SECRETS="'"$WT2"'/secrets"; ENVFILE="'"$WT2"'/env"; WARP_ENV="'"$WT2"'/warp.env"
+  ANYTLS_OK=0; SS_METHOD=2022-blake3-aes-128-gcm
+  curl(){ return 1; }; ip(){ return 2; }              # 模拟公网 IP 探测完全失败
+  sing-box(){ return 0; }; systemctl(){ return 0; }   # 桩: 只验证不依赖真实服务
+  ( do_warp off ) >/dev/null 2>&1; echo $?' 2>/dev/null)
+if [ "$rc" = "0" ] && [ ! -f "$WT2/warp.env" ]; then
+  echo "PASS  warp off 在公网 IP 探测失败时仍能关闭并删除 warp.env"
+else echo "FAIL  warp off 仍被 detect_net 卡住: rc=$rc, warp.env存在=$([ -f "$WT2/warp.env" ] && echo yes || echo no)"; fail=1; fi
+rm -rf "$WT2"
+
+# 证书 subject 带额外 RDN(OpenSSL 3 输出 "CN=www.bing.com, O=SomeOrg")时,
+# 直接从 CN 截到行尾会把 ", O=..." 当 CN, 于是每次 install 都静默重建自签证书。
+CT="$TMP/cert-cn"; rm -rf "$CT"; mkdir -p "$CT"
+if command -v openssl >/dev/null 2>&1; then
+  MSYS2_ARG_CONV_EXCL="*" openssl req -x509 -nodes -newkey rsa:2048 \
+    -keyout "$(cygpath -w "$CT/key.pem" 2>/dev/null || printf '%s' "$CT/key.pem")" \
+    -out "$(cygpath -w "$CT/cert.pem" 2>/dev/null || printf '%s' "$CT/cert.pem")" \
+    -days 3650 -subj "/CN=www.bing.com/O=SomeOrg" >/dev/null 2>&1
+  if [ -s "$CT/cert.pem" ]; then
+    cp "$CT/cert.pem" "$CT/server.crt"; cp "$CT/key.pem" "$CT/server.key"
+    if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+      SB_DIR="'"$CT"'"; TLS_SNI=www.bing.com; cert_needs_regen' >/dev/null 2>&1; then
+      echo "FAIL  CN 相同但被判需要重建(CN 解析被 O 字段污染)"; fail=1
+    else echo "PASS  证书带额外 RDN 时 CN 仍正确解析, 不会每次重装重建"; fi
+  else echo "skip  (openssl 未生成测试证书)"; fi
+else echo "skip  (未安装 openssl, 跳过证书 CN 测试)"; fi
+rm -rf "$CT"
+
+# authorized_keys 里公钥带 options(from= / restrict, / command=)是常见写法,
+# 只匹配行首会误判成"没有公钥"而拒绝加固。
+HD2="$TMP/harden-opts"; rm -rf "$HD2"; mkdir -p "$HD2/dropin"
+printf 'Include /etc/ssh/sshd_config.d/*.conf\n' > "$HD2/sshd_config"
+harden_opts_rc() {
+  printf '%s\n' "$1" > "$HD2/authorized_keys"
+  rm -f "$HD2/dropin/00-singbox-harden.conf"
+  PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+    detect_os(){ PKG=apt; }; systemctl(){ return 0; }; apt-get(){ return 0; }; sshd(){ return 0; }
+    AKEYS="'"$HD2"'/authorized_keys"; SSHD_CONFIG="'"$HD2"'/sshd_config"; SSHD_DROPIN_DIR="'"$HD2"'/dropin"
+    ( do_harden ) >/dev/null 2>&1; echo $?' 2>/dev/null
+}
+if [ "$(harden_opts_rc 'restrict,command="/bin/true" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI t@h')" = "0" ] \
+   && [ -f "$HD2/dropin/00-singbox-harden.conf" ]; then
+  echo "PASS  harden 接受带 options 前缀的 authorized_keys"
+else echo "FAIL  harden 仍拒绝带 options 前缀的公钥"; fail=1; fi
+if [ "$(harden_opts_rc 'from="1.2.3.4" ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB t@h')" = "0" ]; then
+  echo "PASS  harden 接受 from= 限定来源的公钥"
+else echo "FAIL  harden 拒绝 from= 前缀公钥"; fail=1; fi
+# 注释/无效内容仍必须被拒(修复不能把防锁死护栏一起放宽)
+if [ "$(harden_opts_rc '# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI commented')" != "0" ] \
+   && [ ! -f "$HD2/dropin/00-singbox-harden.conf" ]; then
+  echo "PASS  harden 仍拒绝只有注释、没有真实公钥的 authorized_keys"
+else echo "FAIL  防锁死护栏被放宽(注释行被当成公钥)"; fail=1; fi
+rm -rf "$HD2"
+
+echo
 echo "=== 5) 流量头 + 内嵌脚本 ==="
 render 'render_header "2026-12-31 23:59:59 +0800"' > "$TMP/hdr.txt"
 if grep -q 'add_header Subscription-Userinfo "upload=0; download=0; total=214748364800; expire=1798732799" always;' "$TMP/hdr.txt"; then
@@ -1271,6 +1482,9 @@ D="非法 SNI 被拒";         bad_case TLS_SNI="a;rm -rf"
 D="非法 SUB_TLS 被拒";     bad_case SUB_TLS="on"
 D="非法 LIMIT_GB 被拒";    bad_case LIMIT_GB="abc"
 D="非法 COUNT_MODE 被拒";  bad_case COUNT_MODE="bogus"
+D="非法布尔开关被拒(yes)"; bad_case ENABLE_HY2="yes"
+D="非法布尔开关被拒(true)"; bad_case ENABLE_BBR="true"
+D="合法布尔开关通过";      ok_case  ENABLE_BBR=0 ENABLE_UFW=1
 D="含引号 AIRPORT_NAME 被拒"; bad_case AIRPORT_NAME='bad"name'
 D="相对证书路径被拒";      bad_case SUB_CERT="relative.pem"
 D="含 .. 的证书路径被拒";  bad_case SUB_KEY="/etc/ssl/../key.pem"

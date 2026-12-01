@@ -66,7 +66,7 @@ unset _legacy _legacy_val
 
 for _v in LIMIT_GB COUNT_MODE EXPIRE_AT INTERFACE DOMAIN AIRPORT_NAME NODE_ADDR PUBLIC_IP SUB_HOST ADMIN_PORT \
           HY2_PORT ANYTLS_PORT SS_PORT SS_METHOD TLS_SNI SUB_TLS SUB_CERT SUB_KEY \
-          ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP; do
+          ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP ENABLE_BBR ENABLE_UFW; do
   eval "_CLI_$_v=\"\${$_v:-}\""
 done
 unset _v
@@ -384,6 +384,15 @@ validate_inputs() {
       || die "EXPIRE_AT 格式必须是 'YYYY-MM-DD HH:MM:SS +0800'(含四位时区偏移, 不能是 +08:00 或省略), 当前: '$EXPIRE_AT'"
   fi
   [ -z "$OBFS_PASSWORD" ] || case "$OBFS_PASSWORD" in *[!A-Za-z0-9]*) die "OBFS_PASSWORD 只能含字母数字: '$OBFS_PASSWORD'";; esac
+  # 布尔开关必须只接受 0/1: 这些值会被 write_env 原样写进 /etc/sing-box-node.env,
+  # 而 load_node_env 的白名单只认 0/1; 写进 "yes"/"true" 会让脚本下次读自己的文件时报
+  # "状态文件格式非法", 把用户锁在所有子命令之外。宁可安装前就报错。
+  local _flag _flags="ENABLE_HY2 SS_UDP ENABLE_OBFS ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_BBR ENABLE_UFW"
+  for _flag in $_flags; do
+    eval "_flag_val=\${$_flag:-}"
+    case "$_flag_val" in 0|1) ;; *) die "$_flag 只能是 0 或 1(当前: '${_flag_val}'): 关闭用 0, 开启用 1" ;; esac
+  done
+  unset _flag _flags _flag_val
   # 自定义订阅证书路径: 固定在 /etc/sing-box/ 下, 保证 backup/restore 的 tar 白名单
   # 能覆盖到(否则自定义路径的证书既不会被备份, restore 时还可能误删目标文件)。
   local _cert
@@ -535,6 +544,18 @@ require_node_address() {
   valid_node_address "$value" || { err "节点连接地址非法，拒绝生成订阅: '${value:-空}'"; return 1; }
 }
 
+# 判断一个主机名是否其实是 IP 字面量(IPv4/IPv6/带方括号)。
+# 用途: 换 IP 后旧 env 里的 SUB_HOST 是"旧 IP", 它同样满足 SUB_HOST != PUBLIC_IP,
+# 不能像域名那样被反向升格成 DOMAIN, 否则订阅 URL 会被永久钉在旧 IP 上。
+# 纯 shell 实现: 状态读取/hydrate 阶段不想为这个判断再起一个 python 进程。
+is_ip_literal() {
+  local value="${1:-}"
+  [ -n "$value" ] || return 1
+  [[ "$value" =~ ^[0-9.]+$ ]] && return 0   # IPv4(含畸形点分, 一律按 IP 处理更安全)
+  [[ "$value" == *:* ]] && return 0         # IPv6(含 [::1] 这种带方括号的写法)
+  return 1
+}
+
 sub_cert_file() { printf '%s' "${SUB_CERT:-$SB_DIR/sub.crt}"; }
 sub_key_file()  { printf '%s' "${SUB_KEY:-$SB_DIR/sub.key}"; }
 
@@ -640,7 +661,7 @@ valid_state_value() {
         *) return 1 ;;
       esac
       ;;
-    ENABLE_BLOCK_BT|ENABLE_BLOCK_ADS|ENABLE_HY2|ENABLE_OBFS|SS_UDP|CF_VERIFIED)
+    ENABLE_BLOCK_BT|ENABLE_BLOCK_ADS|ENABLE_HY2|ENABLE_OBFS|SS_UDP|CF_VERIFIED|ENABLE_BBR|ENABLE_UFW)
       [[ "$value" = 0 || "$value" = 1 ]]
       ;;
     AIRPORT_NAME)
@@ -706,17 +727,28 @@ load_state_file() {
 
 load_secrets() {
   # 旧版 secrets 里的 VLESS_UUID/REALITY_* 仍接受(否则升级直接报错), 但读完即丢弃。
+  # 必须显式传播 load_state_file 的失败: 否则末尾的赋值语句会把返回值改成 0,
+  # 所有 `load_secrets || die "…为保护现有节点拒绝继续"` 的护栏都会失效,
+  # 半截读取的凭证会被后续 write_secrets 原样写回(把真实密码替换成空值/新值)。
   load_state_file "$SECRETS" HY2_PASSWORD ANYTLS_PASSWORD VLESS_UUID REALITY_PRIVATE_KEY \
-    REALITY_PUBLIC_KEY REALITY_SHORT_ID SUB_PATH SUB_B64_PATH PANEL_PATH SS_PASSWORD OBFS_PASSWORD
-  VLESS_UUID=""; REALITY_PRIVATE_KEY=""; REALITY_PUBLIC_KEY=""; REALITY_SHORT_ID=""
+    REALITY_PUBLIC_KEY REALITY_SHORT_ID SUB_PATH SUB_B64_PATH PANEL_PATH SS_PASSWORD OBFS_PASSWORD || return 1
+  # 读完即丢弃: 这些键只为兼容旧状态文件而保留在读取白名单里。
+  # 用 unset 而不是赋空值: 赋值语句会被 shellcheck 当成"未使用的变量", 也容易被后来者
+  # 误以为是仍然参与渲染的状态; unset 后任何 ${VAR:-} 取值都是空, 语义更明确。
+  unset VLESS_UUID REALITY_PRIVATE_KEY REALITY_PUBLIC_KEY REALITY_SHORT_ID
+  return 0
 }
 
 load_node_env() {
+  # 同 load_secrets: 返回码必须传出去, 否则"运行参数文件格式非法"的 die 永远不会触发,
+  # do_set/do_install 会带着默认值继续跑并把默认值写回 env(静默覆盖真实端口/开关)。
   load_state_file "$ENVFILE" LIMIT_GB EXPIRE_AT INTERFACE COUNT_MODE SUB_HOST PUBLIC_IP DOMAIN AIRPORT_NAME NODE_ADDR \
     HY2_PORT ANYTLS_PORT VLESS_PORT SS_PORT SS_METHOD REALITY_SNI TLS_SNI SUB_TLS SUB_CERT SUB_KEY HY2_HOP_RANGE \
-    HY2_UP HY2_DOWN HY2_UP_MBPS HY2_DOWN_MBPS ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP
+    HY2_UP HY2_DOWN HY2_UP_MBPS HY2_DOWN_MBPS ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP \
+    ENABLE_BBR ENABLE_UFW || return 1
   # 迁移: 旧值只用于兼容读取, 不参与渲染/写回。
-  VLESS_PORT=""; REALITY_SNI=""; HY2_HOP_RANGE=""; HY2_UP=""; HY2_DOWN=""; HY2_UP_MBPS=""; HY2_DOWN_MBPS=""
+  unset VLESS_PORT REALITY_SNI HY2_HOP_RANGE HY2_UP HY2_DOWN HY2_UP_MBPS HY2_DOWN_MBPS
+  return 0
 }
 
 load_cf_env() {
@@ -818,8 +850,12 @@ cert_needs_regen() {
   # 重建不会影响连接，但能让 doctor 的“重跑 install”提示真正成立。
   openssl x509 -checkend $((30*86400)) -noout -in "$SB_DIR/server.crt" >/dev/null 2>&1 || return 0
   local cn
+  # 只取 CN 的值, 到下一个逗号为止: OpenSSL 3 的 subject 形如
+  # "subject=CN=www.bing.com, O=SomeOrg", 直接从 CN 截到行尾会把 ", O=..." 也算进 CN,
+  # 于是 CN != TLS_SNI 恒成立, 每次 install 都会静默重建自签证书。
   cn="$(openssl x509 -noout -subject -in "$SB_DIR/server.crt" 2>/dev/null \
-        | sed -n 's/^subject=.*CN[[:space:]]*=[[:space:]]*//p' | head -n1)"
+        | sed -n 's/^.*CN[[:space:]]*=[[:space:]]*\([^,]*\).*$/\1/p' \
+        | sed 's/[[:space:]]*$//' | head -n1)"
   [ -n "$cn" ] && [ "$cn" != "$TLS_SNI" ] && return 0
   return 1
 }
@@ -862,26 +898,27 @@ merge_env_defaults() {
   fi
   for v in LIMIT_GB COUNT_MODE EXPIRE_AT INTERFACE DOMAIN AIRPORT_NAME NODE_ADDR \
             HY2_PORT ANYTLS_PORT SS_PORT SS_METHOD TLS_SNI SUB_TLS SUB_CERT SUB_KEY \
-            ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP; do
+            ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_HY2 ENABLE_OBFS SS_UDP ENABLE_BBR ENABLE_UFW; do
     eval "cli=\"\${_CLI_$v:-}\""
     [ -n "$cli" ] && printf -v "$v" '%s' "$cli"  # 本次显式传的赢回来
   done
   # PUBLIC_IP / SUB_HOST 不参与上面的循环，单独处理：显式值优先，否则从
   # DOMAIN / 当前公网 IP 重新派生，避免改了 DOMAIN 后订阅 URL 还指向旧 IP。
-  if [ -z "${DOMAIN:-}" ] && [ -n "${SUB_HOST:-}" ] && [ -n "${PUBLIC_IP:-}" ] && [ "$SUB_HOST" != "$PUBLIC_IP" ]; then
-    DOMAIN="$SUB_HOST"   # 旧 env 只存了域名 SUB_HOST、没存 DOMAIN 时，反向补出 DOMAIN
+  # 旧 env 只存了域名 SUB_HOST、没存 DOMAIN 时反向补出 DOMAIN。但必须排除 IP 字面量:
+  # 换 IP 后旧 SUB_HOST 是"旧 IP", 它同样满足 SUB_HOST != PUBLIC_IP, 若当域名升格
+  # 会让 SUB_HOST 被 elif DOMAIN 分支钉死在旧 IP, 订阅 URL 从此拉不到(节点却是新 IP)。
+  if [ -z "${DOMAIN:-}" ] && [ -n "${SUB_HOST:-}" ] && [ -n "${PUBLIC_IP:-}" ] \
+    && [ "$SUB_HOST" != "$PUBLIC_IP" ] && ! is_ip_literal "$SUB_HOST"; then
+    DOMAIN="$SUB_HOST"
   fi
   [ -n "${_CLI_PUBLIC_IP:-}" ] && PUBLIC_IP="$_CLI_PUBLIC_IP"
   if [ -n "${_CLI_SUB_HOST:-}" ]; then
     SUB_HOST="$_CLI_SUB_HOST"
   elif [ -n "${DOMAIN:-}" ]; then
     SUB_HOST="$DOMAIN"
-  elif [ -n "$SUB_HOST" ] && [ "$SUB_HOST" != "$old_public" ]; then
-    # 旧 env 连 PUBLIC_IP 都没存时，SUB_HOST 若仍是 IP 字面量，也应跟随本次探测值。
-    if [ -z "$old_public" ] && { [[ "$SUB_HOST" =~ ^[0-9.]+$ ]] || [[ "$SUB_HOST" == *:* ]]; }; then
-      SUB_HOST="$PUBLIC_IP"
-    fi
-  else
+  elif [ -z "${SUB_HOST:-}" ] || [ "$SUB_HOST" = "$old_public" ] \
+    || { is_ip_literal "$SUB_HOST" && [ "$SUB_HOST" != "$PUBLIC_IP" ]; }; then
+    # 空 / 等于旧公网 IP / 是 IP 字面量但已不是当前公网 IP(换 IP 场景) -> 跟随本次探测
     SUB_HOST="$PUBLIC_IP"
   fi
   # 旧 NODE_ADDR 如果就是旧公网 IP，跟随新公网 IP；域名/显式值保留。
@@ -929,6 +966,8 @@ ENABLE_BLOCK_ADS=$ENABLE_BLOCK_ADS
 ENABLE_HY2=$ENABLE_HY2
 ENABLE_OBFS=$ENABLE_OBFS
 SS_UDP=$SS_UDP
+ENABLE_BBR=$ENABLE_BBR
+ENABLE_UFW=$ENABLE_UFW
 EOF
 }
 
@@ -949,7 +988,11 @@ JSON
 )"
   fi
   local obfs_line=""
-  [ -n "$OBFS_PASSWORD" ] && obfs_line=$'\n      "obfs": { "type": "salamander", "password": "'"$OBFS_PASSWORD"'" },'
+  # 只认 OBFS_PASSWORD 不够: ENABLE_OBFS=0 之后若 secrets 里还留着旧密码(例如 do_warp/
+  # do_update 这类不经过 gen_secrets 的重渲染), 混淆会被悄悄复活, 客户端订阅里却没有,
+  # 表现为"节点突然连不上"。开关和密码必须同时满足才写 obfs。
+  [ "${ENABLE_OBFS:-1}" = 1 ] && [ -n "$OBFS_PASSWORD" ] \
+    && obfs_line=$'\n      "obfs": { "type": "salamander", "password": "'"$OBFS_PASSWORD"'" },'
   # HY2 不再写 up_mbps/down_mbps: 统一使用自动拥塞控制(2026-10 现网口径)。
   local route_json="" warp_ep=""
   if [ "$ENABLE_BLOCK_BT" = 1 ] || [ "$ENABLE_BLOCK_ADS" = 1 ] || [ -n "$WARP_PRIVATE_KEY" ]; then
@@ -1053,7 +1096,7 @@ render_subscription_yaml() {
   HY2_PASSWORD="$HY2_PASSWORD" ANYTLS_PASSWORD="$ANYTLS_PASSWORD" \
   TLS_SNI="$TLS_SNI" \
   SS_PORT="$SS_PORT" SS_METHOD="$SS_METHOD" SS_PASSWORD="$SS_PASSWORD" \
-  OBFS_PASSWORD="$OBFS_PASSWORD" \
+  OBFS_PASSWORD="$OBFS_PASSWORD" ENABLE_OBFS="$ENABLE_OBFS" \
   ENABLE_HY2="$ENABLE_HY2" SS_UDP="$SS_UDP" \
   IS_IPV6="$IS_IPV6" NODE_ADDR="$NODE_ADDR" \
   "$PY" - <<'PY'
@@ -1063,6 +1106,9 @@ v6  = os.environ.get("IS_IPV6", "0") == "1"
 anytls = os.environ["ANYTLS_OK"] == "1"
 hy2_on = os.environ.get("ENABLE_HY2", "1") == "1"
 ss_udp = "true" if os.environ.get("SS_UDP", "1") == "1" else "false"
+# 服务端只在 ENABLE_OBFS=1 且密码非空时写 salamander; 订阅必须用同一判据,
+# 否则客户端会按旧订阅继续发混淆参数、连不上(或反过来明文连被拒)。
+obfs_pw = os.environ.get("OBFS_PASSWORD", "") if os.environ.get("ENABLE_OBFS", "1") == "1" else ""
 
 proxies = []
 hy2 = [
@@ -1074,9 +1120,9 @@ hy2 = [
     f'    sni: {os.environ["TLS_SNI"]}',
     '    skip-cert-verify: true',
 ]
-if os.environ.get("OBFS_PASSWORD", ""):
+if obfs_pw:
     hy2.append('    obfs: salamander')
-    hy2.append(f'    obfs-password: {os.environ["OBFS_PASSWORD"]}')
+    hy2.append(f'    obfs-password: {obfs_pw}')
 hy2 += ['    alpn:', '      - h3']
 if hy2_on:
     proxies.append("\n".join(hy2))
@@ -1227,7 +1273,7 @@ render_share_links() {
   HY2_PASSWORD="$HY2_PASSWORD" ANYTLS_PASSWORD="$ANYTLS_PASSWORD" \
   SS_METHOD="$SS_METHOD" SS_PASSWORD="$SS_PASSWORD" \
   TLS_SNI="$TLS_SNI" \
-  OBFS_PASSWORD="$OBFS_PASSWORD" \
+  OBFS_PASSWORD="$OBFS_PASSWORD" ENABLE_OBFS="$ENABLE_OBFS" \
   ENABLE_HY2="$ENABLE_HY2" \
   IS_IPV6="$IS_IPV6" NODE_ADDR="$NODE_ADDR" \
   "$PY" - <<'PY'
@@ -1240,8 +1286,9 @@ if ":" in ip and not ip.startswith("["):
 tls = os.environ["TLS_SNI"]
 out = []
 hy2q = f"insecure=1&sni={q(tls)}"
-if os.environ.get("OBFS_PASSWORD", ""):
-    hy2q += f"&obfs=salamander&obfs-password={q(os.environ['OBFS_PASSWORD'])}"
+_obfs = os.environ.get("OBFS_PASSWORD", "") if os.environ.get("ENABLE_OBFS", "1") == "1" else ""
+if _obfs:
+    hy2q += f"&obfs=salamander&obfs-password={q(_obfs)}"
 if os.environ.get("ENABLE_HY2", "1") == "1":
     out.append(f"hysteria2://{q(os.environ['HY2_PASSWORD'])}@{ip}:{os.environ['HY2_PORT']}/?{hy2q}#{q('Hysteria2')}")
 if os.environ["ANYTLS_OK"] == "1":
@@ -1701,6 +1748,8 @@ write_singbox_config() {
   ok "sing-box 已启动"
 }
 
+# 额外参数是预留的 source/target 发布对(当前调用点都不传), 不是死代码。
+# shellcheck disable=SC2120
 write_subscription() {
   log "生成 Clash/Mihomo 订阅 + 通用(base64)订阅..."
   mkdir -p "$WWW"
@@ -1853,12 +1902,18 @@ config_nginx() {
     v6_named=$'\n    listen [::]:80;'
   fi
   local tls_listen="" tls_default=""
+  # 启用 443 HTTPS 后, 80 上这两个随机路径仍在明文下发全套凭证(随机路径不是加密)。
+  # 用 308 永久跳转到同 Host 的 https, 让"升级到 HTTPS"真的关掉明文入口。
+  # 307/308 保留方法与请求体, 客户端拉订阅不受影响; 用相对 Location 避免泄漏内部端口。
+  local sub_force_tls=""
   if subscription_tls_enabled; then
     tls_listen=$'\n    listen 443 ssl;\n    ssl_certificate '"$(sub_cert_file)"$';\n    ssl_certificate_key '"$(sub_key_file)"$';'
     [ "$v6_global" = 1 ] && tls_listen+=$'\n    listen [::]:443 ssl;'
     tls_default=$'server {\n    listen 443 ssl default_server;'
     [ "$v6_global" = 1 ] && tls_default+=$'\n    listen [::]:443 ssl default_server;'
     tls_default+=$'\n    ssl_certificate '"$SB_DIR/server.crt"$';\n    ssl_certificate_key '"$SB_DIR/server.key"$';\n    server_name _;\n    return 444;\n}\n\n'
+    # 只有 80 上的请求需要跳; 443 上同路径照常返回内容(否则会自己跳自己)。
+    sub_force_tls=$'\n        if ($scheme = http) { return 308 https://$host$request_uri; }'
   elif [ "$SUB_TLS" = 1 ]; then
     rm -f "$tmp_header"; _rollback_nginx
     err "SUB_TLS=1 需要 DOMAIN=$( [ -n "$DOMAIN" ] && printf '%s' "$DOMAIN" || printf '<域名>' ) 且证书就位: $(sub_cert_file) / $(sub_key_file)"
@@ -1875,7 +1930,7 @@ config_nginx() {
   if [ -s "$PANEL_MAP" ]; then
     panel_inc="include $PANEL_MAP;"$'\n'
     panel_guard=$'\n        if ($sb_ok = 0) { return 302 '"$panel_login"'; }'
-    login_loc=$'    location = '"$panel_login"$' {\n        default_type text/html;\n        try_files $uri =404;\n    }\n'
+    login_loc=$'    location = '"$panel_login"$' {'"$sub_force_tls"$'\n        default_type text/html;\n        try_files $uri =404;\n    }\n'
   fi
   tmp_conf="$(mktemp "$(dirname "$NGINX_CONF")/.singbox-sub.XXXXXX")" || { rm -f "$tmp_header"; _rollback_nginx; return 1; }
   cat >"$tmp_conf" <<EOF
@@ -1893,18 +1948,18 @@ server {
     absolute_redirect off;
 
     location = $SUB_PATH {
-        include $NGINX_SNIPPET;
+        include $NGINX_SNIPPET;$sub_force_tls
         default_type application/octet-stream;
         try_files \$uri =404;
     }
 
     location = $SUB_B64_PATH {
-        include $NGINX_SNIPPET;
+        include $NGINX_SNIPPET;$sub_force_tls
         default_type text/plain;
         try_files \$uri =404;
     }
 
-    location = $PANEL_PATH {$panel_guard
+    location = $PANEL_PATH {$panel_guard$sub_force_tls
         default_type text/html;
         try_files \$uri =404;
     }
@@ -2502,7 +2557,8 @@ do_backup() {
   [ -f "$SECRETS" ] || die "未检测到安装(缺 $SECRETS)"
   # 自定义订阅证书名存在 env 里; best-effort 读出来, 否则备份会漏掉非默认名的证书。
   if [ -f "$ENVFILE" ]; then load_node_env 2>/dev/null || warn "运行参数文件无法解析, 自定义订阅证书可能未打包"; fi
-  local bf="${BACKUP_DIR:-/root}/sing-box-backup-$(date +%Y%m%d-%H%M%S).tar.gz" f files=""
+  local bf f files=""
+  bf="${BACKUP_DIR:-/root}/sing-box-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
   mkdir -p "$(dirname "$bf")" || die "无法创建备份目录: $(dirname "$bf")"
   for f in "$SECRETS" "$ENVFILE" "$WARP_ENV" "$SB_DIR/server.crt" "$SB_DIR/server.key" "$(sub_cert_file)" "$(sub_key_file)"; do
     [ -f "$f" ] && files="$files $f"
@@ -2606,6 +2662,10 @@ do_restore() {
 
   local target source tmp
   local -a restore_publish=() restore_tmps=()
+  # restore 的语义是"恢复到备份时点": 备份里没有的状态文件也会被删掉(例如只含密钥的
+  # 老备份会让 warp.env / sub.crt 消失)。这里把将被删除的现有文件显式列出来,
+  # 避免用户以为 restore 只会"加"不会"减"。
+  local -a restore_drop=()
   for target in "${RESTORE_TX_TARGETS[@]}"; do
     rel="$(_restore_rel "$target")" || die "恢复目标不在 RESTORE_ROOT 内: $target"
     source="$RESTORE_TX_STAGE/$rel"
@@ -2617,9 +2677,16 @@ do_restore() {
       restore_tmps+=("$tmp")
       restore_publish+=("$tmp" "$target")
     else
+      [ -e "$target" ] && restore_drop+=("$target")
       restore_publish+=("-" "$target")
     fi
   done
+  if [ "${#restore_drop[@]}" -gt 0 ]; then
+    warn "以下状态文件不在该备份里, restore 会按「恢复到备份时点」的语义删除它们:"
+    local _d
+    for _d in "${restore_drop[@]}"; do printf '    - %s\n' "$_d"; done
+    note "restore 会删除备份里没有的附属状态(${restore_drop[*]})。若需要保留, 先单独备份这些文件再重跑。"
+  fi
   publish_files_transaction "${restore_publish[@]}" || { rm -f "${restore_tmps[@]}"; die "提交恢复状态文件组失败"; }
   rm -rf "$RESTORE_TX_STAGE"
   RESTORE_TX_STAGE=""
@@ -2654,7 +2721,13 @@ do_harden() {
   command -v systemctl >/dev/null 2>&1 || die "需要 systemd"
   detect_os   # 设 PKG, 装 fail2ban 用
   local akeys="$AKEYS"
-  if ! { [ -s "$akeys" ] && grep -qE '^(ssh-(rsa|ed25519|dss)|ecdsa-sha2-|sk-)' "$akeys"; }; then
+  # 公钥前可能带 options(restrict, / from="1.2.3.4" / command="..." 等), 这些是
+  # authorized_keys 的常见写法。只匹配行首会把它们误判成"没有公钥"而拒绝加固,
+  # 提示却是"未找到有效 SSH 公钥", 用户很难定位。这里允许 key 类型出现在行首或任意空白之后。
+  # 注释行(# 开头)不算公钥, 必须先剔除, 否则"# ssh-ed25519 ..."这种被注释掉的旧公钥
+  # 也能通过检查 —— 那等于把防锁死护栏拆了。
+  if ! { [ -s "$akeys" ] && grep -v '^[[:space:]]*#' "$akeys" \
+        | grep -qE '(^|[[:space:]])(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[a-z0-9-]+|sk-(ssh-ed25519|ecdsa-sha2-[a-z0-9-]+))[[:space:]]'; }; then
     err "未在 $akeys 找到有效 SSH 公钥! 为防止把你锁在门外, 拒绝禁用密码登录。"
     echo "  先在你本地电脑: ssh-copy-id root@<本机IP>  (或手动把公钥粘进 $akeys),"
     echo "  用密钥登录确认能进之后, 再跑: bash install.sh harden"
@@ -2771,6 +2844,10 @@ do_doctor() {
   P(){ printf '  \033[32m✓\033[0m %s\n' "$1"; }
   W(){ printf '  \033[33m!\033[0m %s\n' "$1"; issues=$((issues+1)); }
   F(){ printf '  \033[31m✗\033[0m %s\n' "$1"; issues=$((issues+1)); }
+  # A() 是"提示/需人工确认", 不计入 issues。安全组、ufw 放行这类本机无法判定的事项
+  # 如果用 W() 记数, 每台健康机器都会 ≥1 项, "全部检查通过"就成了永远到不了的分支,
+  # 真故障反而淹没在固定噪声里。
+  A(){ printf '  \033[36mi\033[0m %s\n' "$1"; }
 
   echo "===== sing-box doctor 自检(常见坑) ====="
   # 1) 服务
@@ -2816,13 +2893,13 @@ do_doctor() {
   [ "$miss" = 0 ] && P "节点端口本地监听正常 ($(printf '%s' "$want" | tr ' ' '/'))"
   # 5) 防火墙 / 安全组(头号坑)
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-    W "ufw 已启用: 确认放行 $ANYTLS_PORT/tcp、$SS_PORT/tcp(+udp)、80/tcp$([ "$ENABLE_HY2" = 1 ] && printf '、%s/udp' "$HY2_PORT")$(subscription_tls_enabled && printf '、443/tcp')"
+    A "ufw 已启用: 确认放行 $ANYTLS_PORT/tcp、$SS_PORT/tcp(+udp)、80/tcp$([ "$ENABLE_HY2" = 1 ] && printf '、%s/udp' "$HY2_PORT")$(subscription_tls_enabled && printf '、443/tcp')"
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    W "firewalld 已启用: 确认放行对应端口(含 UDP)"
+    A "firewalld 已启用: 确认放行对应端口(含 UDP)"
   else
     P "未检测到本机防火墙(ufw/firewalld)启用"
   fi
-  W "云厂商安全组要在控制台单独放行——HY2 是 UDP, 最容易漏放 UDP 端口!"
+  A "云厂商安全组要在控制台单独放行——HY2 是 UDP, 最容易漏放 UDP 端口!(本机无法检测, 不计入统计)"
   # 6) 时间同步(TLS 敏感)
   [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && P "系统时间已同步" || W "系统时间未同步: timedatectl set-ntp true"
   # 7) 证书到期
@@ -2977,12 +3054,31 @@ do_update() {
   [ -n "${PUBLIC_IP:-}" ] || detect_net
   SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
   hydrate_legacy_runtime_state
+  # gen_secrets 可能补齐/轮换缺失凭证并重写 secrets。update 不在 do_install 的事务里,
+  # 后面任何一步失败都必须把 secrets 还原, 否则会留下"凭证已换、配置却没落地"的半套状态。
+  local secrets_bak=""
+  if [ -f "$SECRETS" ]; then
+    secrets_bak="$(mktemp "$SB_DIR/.update-secrets.XXXXXX")" || die "无法创建更新回滚目录"
+    cp -a "$SECRETS" "$secrets_bak" || { rm -f "$secrets_bak"; die "无法备份现有密钥文件"; }
+  fi
+  _rollback_update_secrets() {
+    [ -n "$secrets_bak" ] && [ -f "$secrets_bak" ] || return 0
+    if cp -a "$secrets_bak" "$SECRETS"; then rm -f "$secrets_bak"; secrets_bak=""
+    else err "更新失败，且密钥文件回滚失败，备份保留在: $secrets_bak"; fi
+  }
   gen_secrets
   if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
-  write_singbox_config || die "更新后重建配置失败，旧配置已回滚；看 systemctl status sing-box"
-  if [ -n "${SUB_PATH:-}" ]; then
-    SUB_URL_MODE=served write_subscription || die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
+  if ! write_singbox_config; then
+    _rollback_update_secrets
+    die "更新后重建配置失败，旧配置已回滚；看 systemctl status sing-box"
   fi
+  if [ -n "${SUB_PATH:-}" ]; then
+    if ! SUB_URL_MODE=served write_subscription; then
+      _rollback_update_secrets
+      die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
+    fi
+  fi
+  [ -n "$secrets_bak" ] && rm -f "$secrets_bak"
   ok "配置/订阅已按 sing-box ${SB_VER:-unknown} 重建"
   print_pending_notes
 }
@@ -3054,7 +3150,8 @@ do_uninstall() {
   fi
   # 删除前自动备份密钥/参数, 防止一条命令不可逆地销毁全部凭证
   if [ -f "$SECRETS" ] || [ -f "$ENVFILE" ]; then
-    local bdir="/root/sing-box-uninstall-backup-$(date +%Y%m%d-%H%M%S)"
+    local bdir
+    bdir="/root/sing-box-uninstall-backup-$(date +%Y%m%d-%H%M%S)"
     ( umask 077; mkdir -p "$bdir"
       [ -f "$SECRETS" ] && cp -a "$SECRETS" "$bdir/" 2>/dev/null
       [ -f "$ENVFILE" ] && cp -a "$ENVFILE" "$bdir/" 2>/dev/null ) || true
@@ -3214,10 +3311,11 @@ do_warp() {
   load_secrets || die "密钥文件格式非法: $SECRETS"
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
   sync_protocol_flags_from_config
-  detect_net
 
   # 关闭分流: 重渲染"无 WARP"配置(护栏校验); WARP_ENV 状态文件等无 WARP 配置成功落地后才删,
   # 失败则保留原配置与状态, 避免"配置仍带 WARP 但状态文件已丢"的不一致。
+  # 关闭路径完全不需要公网 IP/网卡: 放在 detect_net 之前, 这样探测失败的机器
+  # (API 被墙、ipify 抽风) 仍然能执行应急的 warp off, 不会卡在"请用 PUBLIC_IP= 重新运行"。
   if [ "${1:-}" = "off" ]; then
     [ -f "$WARP_ENV" ] || { ok "未启用 WARP 分流, 无需关闭"; return 0; }
     local warp_off_bak
@@ -3255,6 +3353,9 @@ do_warp() {
 
   command -v systemctl >/dev/null 2>&1 || die "需要 systemd"
   detect_os
+  # 只有"开启/改站点"才需要公网 IP 与网卡信息(探测失败时给出明确报错);
+  # 上面的 off 分支已经提前返回, 不受这里影响。
+  detect_net
   local req_sites="$WARP_SITES"   # 本次显式传入的 WARP_SITES(在 source warp.env 覆盖前先记下)
 
   if [ -f "$WARP_ENV" ]; then
