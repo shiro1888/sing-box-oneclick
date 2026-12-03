@@ -129,7 +129,7 @@ LIMIT_GB=500 COUNT_MODE=tx AIRPORT_NAME=JP-01 bash install.sh
 | `SUB_TLS` | `auto` | 订阅传输：`auto`=有 `DOMAIN` 且证书就位就走 443 HTTPS；`1`=强制（缺证书报错）；`0`=只用 80 HTTP |
 | `ENABLE_HY2` | `1` | 是否部署 **Hysteria2**。`0` = 不装：不写 hy2 入站、订阅与分享链接不含 HY2、不放行其 UDP 端口。甲骨文小机、或被 DDoS 清洗过的机器走 TCP 组合时用（见下方「按机型选协议组合」） |
 | `SS_UDP` | `1` | SS2022 是否走 UDP。`0` = TCP-only 稳定版：订阅写 `udp: false`、服务端 `network: tcp`、不放行 SS 的 UDP 端口 |
-| `ENABLE_BBR` | `1` | 开启 BBR（纯 sysctl，安全）。**会持久化到 env**，关过一次后重装不会自己又打开 |
+| `ENABLE_BBR` | `1` | 开启 BBR（纯 sysctl，安全）。**会持久化到 env**，关过一次后重装不会自己又打开；改为 `0` 时会清理 `modules-load` 残留并尝试在线切回 cubic |
 | `ENABLE_UFW` | `0` | 自动配置并**启用** ufw（默认关，避免把自己 SSH 关在外面）。同样持久化 |
 | `ENABLE_OBFS` | `1` | HY2 **salamander 混淆**，让 Hysteria2 不像 QUIC（默认开，抗 QUIC 整体识别/限速；`0` 关） |
 | `ENABLE_BLOCK_BT` | `1` | **拦截 BT/PT**（默认开）。很多商家封 BT，挂了会收滥用投诉甚至停机；`0` 关 |
@@ -254,6 +254,8 @@ sudo KOMARI_ENDPOINT='https://你的komari面板' KOMARI_TOKEN='节点token' bas
 3. 重跑 `sudo bash install.sh`（或 `install.sh set SUB_TLS=1`）。脚本检测到 `DOMAIN` + 证书就自动给订阅 server 加 `listen 443 ssl`，订阅 URL 变成 `https://node.example.com/随机路径`；**同时 80 上的订阅/看板路径会 308 跳转到 https**，明文入口不再下发凭证。443 默认 server 对未知 SNI 直接 444 关闭，不暴露任何内容。
 
 > 跳转只作用于那几个随机路径（订阅 YAML / 通用订阅 / 看板 / 登录页），首页与未知路径仍是 404。用 `SUB_TLS=0` 或不配域名时不会插入跳转，纯 HTTP 部署行为不变。
+>
+> 用 acme.sh / certbot 的 **webroot** 方式做 HTTP-01 续期时，脚本已在 80 上保留 `/.well-known/acme-challenge/` 明文路径（不参与 308 跳转）；把验证文件放到 `/var/www/html/.well-known/acme-challenge/` 即可。用 DNS-01 或 Standalone 方式则不需要这条。
 4. 证书续期后重跑一次 `install.sh` 让 nginx 加载新证书（`doctor` 会检查 30 天到期）。
 
 - 临时缓解：拉完就把订阅文件删掉、只在本地保存。

@@ -283,9 +283,13 @@ state_has_key() {
 # 老版本没有持久化端口/SNI/NODE_ADDR/订阅名。首次升级时从现有订阅和看板回填，
 # 避免单独运行 panel/set 时拿默认值重生成出与真实服务不一致的链接。
 hydrate_legacy_runtime_state() {
-  [ -n "${PUBLIC_IP:-}" ] || return 0
-  NODE_ADDR="${NODE_ADDR:-$PUBLIC_IP}"
-  if [ -z "${DOMAIN:-}" ] && [ -n "${SUB_HOST:-}" ] && [ "$SUB_HOST" != "$PUBLIC_IP" ]; then DOMAIN="$SUB_HOST"; fi
+  # 不要求 PUBLIC_IP: 回填端口/SNI/机场名并不需要公网 IP。要求它会让
+  # `warp off` 这类应急命令在探测失败的机器上直接跳过回填、用默认端口重写配置。
+  [ -n "${PUBLIC_IP:-}" ] && NODE_ADDR="${NODE_ADDR:-$PUBLIC_IP}"
+  if [ -z "${DOMAIN:-}" ] && [ -n "${SUB_HOST:-}" ] && [ -n "${PUBLIC_IP:-}" ] \
+    && [ "$SUB_HOST" != "$PUBLIC_IP" ] && ! is_ip_literal "$SUB_HOST"; then
+    DOMAIN="$SUB_HOST"
+  fi
 
   # 老版本可能还没有看板页；不能因为 PANEL_PATH 为空就跳过订阅 YAML 里的端口/SNI 回填。
   local yaml="" panel=""
@@ -339,7 +343,7 @@ if panel_path and panel_path.exists():
             print(f"AIRPORT_NAME={title}")
 PY
   )
-  case "$PUBLIC_IP" in *:*) IS_IPV6=1 ;; *) IS_IPV6=0 ;; esac
+  case "${PUBLIC_IP:-}" in *:*) IS_IPV6=1 ;; *) IS_IPV6=0 ;; esac
 }
 
 ver_ge() { # ver_ge A B  -> A >= B ?
@@ -389,7 +393,7 @@ validate_inputs() {
   # "状态文件格式非法", 把用户锁在所有子命令之外。宁可安装前就报错。
   local _flag _flags="ENABLE_HY2 SS_UDP ENABLE_OBFS ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_BBR ENABLE_UFW"
   for _flag in $_flags; do
-    eval "_flag_val=\${$_flag:-}"
+    printf -v _flag_val '%s' "${!_flag:-}"
     case "$_flag_val" in 0|1) ;; *) die "$_flag 只能是 0 或 1(当前: '${_flag_val}'): 关闭用 0, 开启用 1" ;; esac
   done
   unset _flag _flags _flag_val
@@ -1277,6 +1281,7 @@ render_share_links() {
   ENABLE_HY2="$ENABLE_HY2" \
   IS_IPV6="$IS_IPV6" NODE_ADDR="$NODE_ADDR" \
   "$PY" - <<'PY'
+import base64
 import os, urllib.parse as u
 def q(s): return u.quote(str(s), safe='')
 ip  = os.environ.get("NODE_ADDR") or os.environ["PUBLIC_IP"]
@@ -1293,8 +1298,14 @@ if os.environ.get("ENABLE_HY2", "1") == "1":
     out.append(f"hysteria2://{q(os.environ['HY2_PASSWORD'])}@{ip}:{os.environ['HY2_PORT']}/?{hy2q}#{q('Hysteria2')}")
 if os.environ["ANYTLS_OK"] == "1":
     out.append(f"anytls://{q(os.environ['ANYTLS_PASSWORD'])}@{ip}:{os.environ['ANYTLS_PORT']}/?insecure=1&sni={q(tls)}#{q('AnyTLS')}")
-# SS2022(SIP022): method:password(密码百分号编码), 不做 base64
-out.append(f"ss://{os.environ['SS_METHOD']}:{q(os.environ['SS_PASSWORD'])}@{ip}:{os.environ['SS_PORT']}#{q('SS2022')}")
+# SIP022 的 2022-* 方法: userinfo 是 method:password(密码百分号编码);
+# 传统 AEAD/stream 方法(SIP002): userinfo 必须是 base64url(method:password), 不能直接写明文。
+_method = os.environ['SS_METHOD']; _pw = os.environ['SS_PASSWORD']
+if _method.startswith("2022-"):
+    _userinfo = f"{_method}:{q(_pw)}"
+else:
+    _userinfo = base64.urlsafe_b64encode(f"{_method}:{_pw}".encode()).decode().rstrip("=")
+out.append(f"ss://{_userinfo}@{ip}:{os.environ['SS_PORT']}#{q('SS2022')}")
 import sys
 sys.stdout.write("\n".join(out) + "\n")
 PY
@@ -1584,8 +1595,16 @@ write_admin_py() {
   cat >"$ADMIN_PY" <<'PYEOF'
 #!/usr/bin/env python3
 import json, os, re, hmac, subprocess, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
+
+# Python 3.6(RHEL 8 自带)没有 ThreadingHTTPServer, 用标准库等价实现兜底。
+try:
+    from http.server import ThreadingHTTPServer
+except ImportError:
+    import socketserver
+    class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
+        daemon_threads = True
 
 LOCK = threading.Lock()   # 串行化改动类动作, 防两个请求同时改 config/env
 
@@ -1615,7 +1634,9 @@ PORT  = int(CFG.get("ADMIN_PORT", "8088"))
 
 def run(args, timeout=120):
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        # capture_output/text 是 3.7+; 用 PIPE + universal_newlines 兼容 Python 3.6。
+        r = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=timeout)
         return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
     except Exception as e:
         return 1, str(e)
@@ -1725,11 +1746,19 @@ PYEOF
 
 render_header() {
   LIMIT_GB="$LIMIT_GB" EXPIRE_AT_VAL="$1" "$PY" - <<'PY'
-import os, datetime
-limit = int(float(os.environ["LIMIT_GB"]) * 1024 ** 3)
+import os, datetime, sys
+try:
+    limit = int(float(os.environ["LIMIT_GB"]) * 1024 ** 3)
+except (ValueError, TypeError, OverflowError):
+    sys.exit(f"LIMIT_GB 不是合法数字: {os.environ.get('LIMIT_GB', '')!r}")
 # EXPIRE_AT 留空 -> expire=0(客户端普遍视为"无到期"), 与 traffic_limit.py 口径一致
 _raw = os.environ["EXPIRE_AT_VAL"].strip()
-exp = int(datetime.datetime.strptime(_raw, "%Y-%m-%d %H:%M:%S %z").timestamp()) if _raw else 0
+try:
+    exp = int(datetime.datetime.strptime(_raw, "%Y-%m-%d %H:%M:%S %z").timestamp()) if _raw else 0
+except ValueError:
+    # 正则只能校验"长得像日期", 2026-02-30 这类不存在的日历日会在这里才暴露。
+    # 直接 traceback 对用户毫无意义; 给中文提示, 由调用方事务回滚。
+    sys.exit(f"EXPIRE_AT 不是合法日期: {_raw!r}(示例: '2026-12-31 23:59:59 +0800')")
 print(f'add_header Subscription-Userinfo "upload=0; download=0; total={limit}; expire={exp}" always;')
 PY
 }
@@ -1947,6 +1976,13 @@ server {
     # 若该 vhost 后续放到内部 TLS 端口后面，保持相对 Location，避免把内部端口泄漏给浏览器。
     absolute_redirect off;
 
+    # 给 acme.sh/certbot 的 HTTP-01 验证留一条明文通道(证书续期需要)。
+    # 它不参与 308 跳转, 也不受影响订阅的随机路径保护(只暴露 .well-known 下的文件)。
+    location ^~ /.well-known/acme-challenge/ {
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+
     location = $SUB_PATH {
         include $NGINX_SNIPPET;$sub_force_tls
         default_type application/octet-stream;
@@ -2089,15 +2125,25 @@ def main():
     if not dry_run:
         os.makedirs(STATE_DIR, exist_ok=True)
     env = load_env()
-    limit_bytes = int(float(env.get("LIMIT_GB", "200")) * 1024 ** 3)
+    try:
+        limit_bytes = int(float(env.get("LIMIT_GB", "200")) * 1024 ** 3)
+    except (ValueError, TypeError, OverflowError):
+        print(f"Invalid LIMIT_GB: {env.get('LIMIT_GB')!r}", file=sys.stderr)
+        sys.exit(1)
     interface = env.get("INTERFACE", "eth0")
     mode = env.get("COUNT_MODE", "tx")
     # EXPIRE_AT 缺失/为空时不崩溃, 回退 expire=0(多数客户端视为"无到期")。
     expire_raw = env.get("EXPIRE_AT")
-    expire = parse_expire(expire_raw) if expire_raw else 0
+    try:
+        expire = parse_expire(expire_raw) if expire_raw else 0
+    except ValueError:
+        print(f"Invalid EXPIRE_AT: {expire_raw!r}", file=sys.stderr)
+        sys.exit(1)
 
     try:
-        result = subprocess.run(["vnstat", "--json"], capture_output=True, text=True, check=True)
+        # 不用 capture_output/text(3.7+): RHEL 8 自带 Python 3.6, 保留 universal_newlines 写法。
+        result = subprocess.run(["vnstat", "--json"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, universal_newlines=True, check=True)
         data = json.loads(result.stdout)
     except Exception as e:
         print(f"Error running vnstat: {e}", file=sys.stderr)
@@ -2202,6 +2248,14 @@ EOF
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
+  else
+    # ENABLE_BBR=0 不能只做到"不写新配置": 之前开过 BBR 的机器, 现有内核参数仍是 bbr,
+    # modules-load 也还留着, 重启后又被拉起。这里主动清理并尝试切回 cubic。
+    rm -f "$BBR_MODULE_CONF" 2>/dev/null || true
+    if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo)" = bbr ]; then
+      sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 \
+        || warn "ENABLE_BBR=0: 当前仍是 bbr, 内核不允许在线切换, 重启后按新配置生效"
+    fi
   fi
   sysctl --system >/dev/null 2>&1 || true
   local rmem; rmem="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
@@ -2544,7 +2598,10 @@ NoNewPrivileges=no
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
-  systemctl enable --now singbox-admin >/dev/null 2>&1 || die "管理面板服务启动失败(看 journalctl -u singbox-admin)"
+  # 先 enable 再 restart: 之前用 enable --now, 服务已经 active 时不会重启,
+  # 改了 ADMIN_PORT / token 后仍跑在旧端口, 用户拿到的新访问地址是死的。
+  systemctl enable singbox-admin >/dev/null 2>&1 || die "管理面板服务 enable 失败(看 journalctl -u singbox-admin)"
+  systemctl restart singbox-admin >/dev/null 2>&1 || die "管理面板服务启动失败(看 journalctl -u singbox-admin)"
   systemctl is-active singbox-admin >/dev/null 2>&1 || die "管理面板未在运行(看 journalctl -u singbox-admin)"
 
   ok "管理面板已启动(仅监听 127.0.0.1:$ADMIN_PORT, 不暴露公网)"
@@ -3062,7 +3119,7 @@ do_update() {
   hydrate_legacy_runtime_state
   # gen_secrets 可能补齐/轮换缺失凭证并重写 secrets。update 不在 do_install 的事务里,
   # 后面任何一步失败都必须把 secrets 还原, 否则会留下"凭证已换、配置却没落地"的半套状态。
-  local secrets_bak=""
+  local secrets_bak="" old_sub="$SUB_PATH" old_b64="$SUB_B64_PATH" old_panel="$PANEL_PATH"
   if [ -f "$SECRETS" ]; then
     secrets_bak="$(mktemp "$SB_DIR/.update-secrets.XXXXXX")" || die "无法创建更新回滚目录"
     cp -a "$SECRETS" "$secrets_bak" || { rm -f "$secrets_bak"; die "无法备份现有密钥文件"; }
@@ -3082,6 +3139,16 @@ do_update() {
     if ! SUB_URL_MODE=served write_subscription; then
       _rollback_update_secrets
       die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
+    fi
+    # 老版本 secrets 缺 SUB_B64_PATH/PANEL_PATH 时 gen_secrets 会生成新随机路径。
+    # 此时只写文件不重配 nginx, 订阅 URL 会 404; 必须把新的精确 location 落下去。
+    if [ "$SUB_PATH" != "$old_sub" ] || [ "${SUB_B64_PATH:-}" != "$old_b64" ] || [ "${PANEL_PATH:-}" != "$old_panel" ]; then
+      EXPIRE_VALUE="${EXPIRE_AT:-}"
+      if ! config_nginx; then
+        _rollback_update_secrets
+        die "配置已更新，但订阅路径变化后重配 nginx 失败；请重跑 install.sh 修复"
+      fi
+      ok "订阅/看板路径已变化, nginx 已同步新路径"
     fi
   fi
   [ -n "$secrets_bak" ] && rm -f "$secrets_bak"
@@ -3131,7 +3198,12 @@ do_menu() {
       # 否则只用菜单的人永远不知道有 panel-pass 这回事, 看板就一直裸着。
       s|S) printf '  设置看板登录密码(留空=随机生成, 输入 off=关闭登录): '; read -r pw || true
            if [ "$pw" = off ]; then run_menu_action with_maintenance_lock do_panel_pass off
-           else run_menu_action with_maintenance_lock do_panel_pass "${pw:-$(openssl rand -hex 12)}"; fi ;;
+           else
+             pw="${pw:-$(openssl rand -hex 12)}"
+             # 随机生成的密码必须当场打印: 否则用户只知道"设了个密码", 永远进不去看板。
+             echo "  本次看板登录密码: $pw  (请立即记下; 之后可用同一命令重新设置)"
+             run_menu_action with_maintenance_lock do_panel_pass "$pw"
+           fi ;;
       k|K) printf '  KOMARI_ENDPOINT: '; read -r ke || true; printf '  KOMARI_TOKEN: '; read -r kt || true
             if [ -n "${ke:-}" ] && [ -n "${kt:-}" ]; then run_menu_action env KOMARI_ENDPOINT="$ke" KOMARI_TOKEN="$kt" bash "$0" komari; else echo "  已取消"; fi ;;
       b|B) run_menu_action do_backup ;;
@@ -3316,6 +3388,9 @@ do_warp() {
   [ -f "$SECRETS" ] || die "请先运行安装(bash install.sh)再开 WARP 分流"
   load_secrets || die "密钥文件格式非法: $SECRETS"
   if [ -f "$ENVFILE" ]; then load_node_env || die "运行参数文件格式非法: $ENVFILE"; fi
+  # warp 会重新渲染整份 config。老 env 可能缺端口/SNI, 必须先按旧订阅/看板回填,
+  # 否则会用默认 443/4434/4435 覆盖真实的非默认端口(off 路径同样受影响)。
+  hydrate_legacy_runtime_state
   sync_protocol_flags_from_config
 
   # 关闭分流: 重渲染"无 WARP"配置(护栏校验); WARP_ENV 状态文件等无 WARP 配置成功落地后才删,

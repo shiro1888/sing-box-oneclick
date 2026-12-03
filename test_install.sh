@@ -1023,6 +1023,98 @@ if printf '%s' "$out" | grep -q 'expire=1798732799'; then
   echo "PASS  EXPIRE_AT 有值时仍正常换算时间戳"; else echo "FAIL  有值时换算异常"; fail=1; fi
 
 echo
+echo "=== 4q2) 非法日期/限额给中文提示而不是 Python traceback ==="
+# 正则只能校验"长得像日期"; 2026-02-30 这类不存在的日历日以前会在 render_header 里
+# 抛 ValueError traceback, 用户看不懂, 也不知道是哪个参数错了。
+out=$(render 'render_header "2026-02-30 00:00:00 +0800"' 2>&1)
+if printf '%s' "$out" | grep -q 'EXPIRE_AT 不是合法日期' && ! printf '%s' "$out" | grep -q 'Traceback'; then
+  echo "PASS  非法日历日给出中文提示且无 traceback"
+else echo "FAIL  非法日期仍抛 traceback: $(printf '%s' "$out" | head -2)"; fail=1; fi
+out=$(render 'LIMIT_GB=abc; render_header ""' 2>&1)
+if printf '%s' "$out" | grep -q 'LIMIT_GB 不是合法数字' && ! printf '%s' "$out" | grep -q 'Traceback'; then
+  echo "PASS  非法 LIMIT_GB 给出中文提示且无 traceback"
+else echo "FAIL  非法 LIMIT_GB 仍抛 traceback: $(printf '%s' "$out" | head -2)"; fail=1; fi
+
+echo
+echo "=== 4q3) 传统 SS cipher 的分享链接按 SIP002 编码 ==="
+# SIP022 的 2022-* 用 method:password; 传统 AEAD/stream 方法必须 base64url(method:password)。
+# 直接写 ss://aes-256-gcm:secret@... 在只认 SIP002 的客户端里会导入失败。
+LINKS_LEGACY="$(ANYTLS_OK=0 ENABLE_HY2=0 SS_METHOD=aes-256-gcm SS_PASSWORD=secret render render_share_links)"
+if printf '%s' "$LINKS_LEGACY" | python -c "
+import base64, sys
+line = [l for l in sys.stdin.read().splitlines() if l.startswith('ss://')][0]
+u = line.split('://',1)[1].split('@',1)[0]
+print(base64.urlsafe_b64decode(u + '=' * (-len(u) % 4)).decode())
+" 2>/dev/null | grep -qx 'aes-256-gcm:secret'; then
+  echo "PASS  传统 cipher 的 ss:// userinfo 是 base64url(method:password)"
+else echo "FAIL  传统 cipher 分享链接格式错误: $LINKS_LEGACY"; fail=1; fi
+
+echo
+echo "=== 4q4) 运维命令回归: 随机密码可见 / admin 重启 / warp/update/ACME/3.6 ==="
+grep -qF '本次看板登录密码' install.sh \
+  && echo "PASS  菜单随机看板密码会打印给用户" \
+  || { echo "FAIL  菜单随机密码不可见"; fail=1; }
+grep -qF 'systemctl restart singbox-admin' install.sh \
+  && echo "PASS  改 ADMIN_PORT 后重启 admin 服务" \
+  || { echo "FAIL  admin 改端口不重启"; fail=1; }
+awk '/^do_warp\(\)/,/^}/' install.sh | grep -qF 'hydrate_legacy_runtime_state' \
+  && echo "PASS  do_warp 会先回填旧 env 缺失的端口/SNI" \
+  || { echo "FAIL  do_warp 缺少状态回填"; fail=1; }
+awk '/^do_update\(\)/,/^}/' install.sh | grep -qF 'config_nginx' \
+  && echo "PASS  do_update 在订阅路径变化时重配 nginx" \
+  || { echo "FAIL  do_update 路径变化不重配 nginx"; fail=1; }
+grep -qF 'acme-challenge' install.sh \
+  && echo "PASS  nginx 配置保留 ACME HTTP-01 路径" \
+  || { echo "FAIL  缺少 ACME 路径, 证书续期会失败"; fail=1; }
+if grep -qE 'subprocess\.run\(.*capture_output|subprocess\.run\(.*text=True' install.sh; then
+  echo "FAIL  install.sh 仍有 Python 3.7+ 专有参数(RHEL 8 的 3.6 会崩)"; fail=1
+else echo "PASS  内嵌脚本兼容 Python 3.6(capture_output/text=True 已移除)"; fi
+awk '/^config_sysctl\(\)/,/^}/' install.sh | grep -qF 'rm -f "$BBR_MODULE_CONF"' \
+  && echo "PASS  ENABLE_BBR=0 会清理 modules-load 残留" \
+  || { echo "FAIL  ENABLE_BBR=0 仍留 modules-load"; fail=1; }
+
+echo
+echo "=== 4q5) hydrate_legacy_runtime_state 无公网 IP 也能回填端口 ==="
+# warp off 是应急命令, 不能依赖 detect_net; hydrate 必须能在没有 PUBLIC_IP 时
+# 仍从旧订阅 YAML 回填 HY2/AnyTLS/SS 端口与 SNI, 否则 warp off 会用默认端口重写配置。
+HYD="$TMP/hydrate"; rm -rf "$HYD"; mkdir -p "$HYD/www"
+printf 'HY2_PASSWORD=pw1\nANYTLS_PASSWORD=pw2\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\nSUB_PATH=/sub.yaml\n' > "$HYD/secrets"
+printf 'LIMIT_GB=200\n' > "$HYD/env"
+cat > "$HYD/www/sub.yaml" <<'Y'
+proxies:
+  - name: "Hysteria2"
+    type: hysteria2
+    server: 1.2.3.4
+    port: 8443
+    sni: old.example.com
+  - name: "AnyTLS"
+    type: anytls
+    server: 1.2.3.4
+    port: 9443
+    sni: old.example.com
+  - name: "SS2022"
+    type: ss
+    server: 1.2.3.4
+    port: 10443
+    cipher: 2022-blake3-aes-128-gcm
+proxy-groups:
+  - name: "🚀 节点选择"
+Y
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail
+  # 顶层 export 了 HY2_PORT/PUBLIC_IP 等公共测试参数, 会变成 _CLI_* 而跳过 hydrate;
+  # 这个用例要模拟"老 env 什么都没有", 先清掉。
+  unset HY2_PORT ANYTLS_PORT SS_PORT TLS_SNI PUBLIC_IP NODE_ADDR
+  source ./install.sh >/dev/null 2>&1
+  SB_DIR="'"$HYD"'"; SECRETS="'"$HYD"'/secrets"; ENVFILE="'"$HYD"'/env"; WWW="'"$HYD"'/www"
+  load_secrets; load_node_env; hydrate_legacy_runtime_state
+  printf "%s|%s|%s|%s" "$HY2_PORT" "$ANYTLS_PORT" "$SS_PORT" "$TLS_SNI"' 2>/dev/null)
+out="${out//$'\r'/}"
+if [ "$out" = "8443|9443|10443|old.example.com" ]; then
+  echo "PASS  hydrate 在无公网 IP 时仍回填端口/SNI"
+else echo "FAIL  hydrate 未正确回填: got '$out'"; fail=1; fi
+rm -rf "$HYD"
+
+echo
 echo "=== 4r) 纯 IPv6 机支持(ipv6/DNS/URI 方括号) ==="
 V6ENV='PUBLIC_IP=2001:db8::1 IS_IPV6=1 NODE_ADDR=2001:db8::1'
 out=$(env $V6ENV PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; render_subscription_yaml' 2>/dev/null)
