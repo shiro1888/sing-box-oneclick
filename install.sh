@@ -2253,7 +2253,11 @@ config_firewall() {
   else
     note "云安全组(服务商控制台)必须放行: $tcp_hint(本机按 TCP-only 组合部署, 无需放行 UDP)。本脚本改不了云端安全组。"
   fi
-  if ! command -v ufw >/dev/null 2>&1; then return 0; fi
+  if ! command -v ufw >/dev/null 2>&1; then
+    # RHEL 系通常没有 ufw(用 firewalld), 显式要 UFW 时至少告诉用户"没做", 别静默跳过
+    [ "$ENABLE_UFW" = 1 ] && warn "ENABLE_UFW=1 但本机未安装 ufw(非 Debian 系常见), 已跳过主机防火墙配置; 云安全组仍需自行放行"
+    return 0
+  fi
   _ufw_allow_ports() {
     local p
     for p in $tcp_ports; do ufw allow "$p"/tcp >/dev/null 2>&1 || true; done
@@ -2726,8 +2730,10 @@ do_harden() {
   # 提示却是"未找到有效 SSH 公钥", 用户很难定位。这里允许 key 类型出现在行首或任意空白之后。
   # 注释行(# 开头)不算公钥, 必须先剔除, 否则"# ssh-ed25519 ..."这种被注释掉的旧公钥
   # 也能通过检查 —— 那等于把防锁死护栏拆了。
+  # sk-* 是 FIDO2 安全钥匙, 类型名必须带 @openssh.com 后缀(sk-ssh-ed25519@openssh.com);
+  # 只写 sk-ssh-ed25519 会漏掉它们, 把用了硬件钥匙的用户误判成"没有公钥"。
   if ! { [ -s "$akeys" ] && grep -v '^[[:space:]]*#' "$akeys" \
-        | grep -qE '(^|[[:space:]])(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[a-z0-9-]+|sk-(ssh-ed25519|ecdsa-sha2-[a-z0-9-]+))[[:space:]]'; }; then
+        | grep -qE '(^|[[:space:]])(ssh-(rsa|ed25519|dss)|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9.-]+@openssh\.com)[[:space:]]'; }; then
     err "未在 $akeys 找到有效 SSH 公钥! 为防止把你锁在门外, 拒绝禁用密码登录。"
     echo "  先在你本地电脑: ssh-copy-id root@<本机IP>  (或手动把公钥粘进 $akeys),"
     echo "  用密钥登录确认能进之后, 再跑: bash install.sh harden"

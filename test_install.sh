@@ -1346,6 +1346,12 @@ else echo "FAIL  harden 仍拒绝带 options 前缀的公钥"; fail=1; fi
 if [ "$(harden_opts_rc 'from="1.2.3.4" ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB t@h')" = "0" ]; then
   echo "PASS  harden 接受 from= 限定来源的公钥"
 else echo "FAIL  harden 拒绝 from= 前缀公钥"; fail=1; fi
+# FIDO2 安全钥匙的类型名带 @openssh.com(sk-ssh-ed25519@openssh.com), 也是合法公钥;
+# 按 sk-ssh-ed25519 这种前缀匹配会把它漏掉, 硬件钥匙用户会被误判成"没有公钥"而无法加固。
+if [ "$(harden_opts_rc 'sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAAA t@h')" = "0" ] \
+   && [ "$(harden_opts_rc 'sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBBB t@h')" = "0" ]; then
+  echo "PASS  harden 接受 FIDO2 sk-*@openssh.com 安全钥匙"
+else echo "FAIL  harden 拒绝 FIDO2 sk-* 公钥"; fail=1; fi
 # 注释/无效内容仍必须被拒(修复不能把防锁死护栏一起放宽)
 if [ "$(harden_opts_rc '# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI commented')" != "0" ] \
    && [ ! -f "$HD2/dropin/00-singbox-harden.conf" ]; then
