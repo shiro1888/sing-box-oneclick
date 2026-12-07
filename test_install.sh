@@ -256,6 +256,13 @@ fi
 # EXPIRE_AT 带空格作为单个参数(对应菜单 do_set "$kv")应成功
 PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$SETD"'/env"; SECRETS="'"$SETD"'/secrets"; TRAFFIC_PY="'"$SETD"'/nope.py"; do_set "EXPIRE_AT=2030-01-02 03:04:05 +0800"' >/dev/null 2>&1
 if grep -q 'EXPIRE_AT="2030-01-02 03:04:05 +0800"' "$SETD/env"; then echo "PASS  set EXPIRE_AT(带空格单参数)成功"; else echo "FAIL  set EXPIRE_AT 空格"; grep EXPIRE_AT "$SETD/env"; fail=1; fi
+# EXPIRE_AT= (空值) 必须能清除到期日; 以前设过之后只能手改 env, 命令永远清不掉
+PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$SETD"'/env"; SECRETS="'"$SETD"'/secrets"; TRAFFIC_PY="'"$SETD"'/nope.py"; do_set "EXPIRE_AT="' >/dev/null 2>&1
+if grep -q '^EXPIRE_AT=""$' "$SETD/env"; then echo "PASS  set EXPIRE_AT= 清除到期日(不再只能手改 env)"; else echo "FAIL  set EXPIRE_AT= 未能清除"; grep EXPIRE_AT "$SETD/env"; fail=1; fi
+# 非法值仍必须被拒(清除只认空串, 不能把乱填的日期也放过去)
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$SETD"'/env"; SECRETS="'"$SETD"'/secrets"; TRAFFIC_PY="'"$SETD"'/nope.py"; do_set "EXPIRE_AT=2030-13-40 00:00:00 +0800"' >/dev/null 2>&1; then
+  echo "FAIL  set 应拒绝格式错误的 EXPIRE_AT"; fail=1
+else echo "PASS  set 仍拒绝格式错误的 EXPIRE_AT"; fi
 # 畸形 LIMIT_GB(多点)应被拒, 不污染 env
 if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; ENVFILE="'"$SETD"'/env"; SECRETS="'"$SETD"'/secrets"; TRAFFIC_PY="'"$SETD"'/nope.py"; do_set LIMIT_GB=5.5.5' >/dev/null 2>&1; then echo "FAIL  畸形 LIMIT_GB 应被拒"; fail=1; else echo "PASS  畸形 LIMIT_GB(5.5.5)被拒"; fi
 # do_set 拒绝不存在的网卡(打错网卡名会让 vnstat 取不到数据、配额限流静默失效); 用 ip 桩函数模拟存在/不存在
@@ -1318,6 +1325,24 @@ out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev
 if [ "$out" = "node.example.com|node.example.com" ]; then
   echo "PASS  旧 env 只存域名的场景仍能反向补出 DOMAIN"
 else echo "FAIL  域名反向回填被误伤: got '$out'"; fail=1; fi
+# 改 DOMAIN 时: NODE_ADDR 正好是旧域名(用户当初跟着域名填的)应跟随新域名;
+# 独立域名/IP 是刻意的连接入口, 不能被顺手改掉。
+printf 'LIMIT_GB=200\nDOMAIN="old.example.com"\nSUB_HOST="old.example.com"\nPUBLIC_IP="203.0.113.10"\nNODE_ADDR="old.example.com"\n' > "$MT/env-follow"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  ENVFILE="'"$MT"'/env-follow"; PUBLIC_IP=198.51.100.20; DOMAIN=new.example.com; _CLI_DOMAIN=new.example.com
+  merge_env_defaults >/dev/null 2>&1
+  printf "%s|%s" "$SUB_HOST" "$NODE_ADDR"' 2>/dev/null)
+if [ "$out" = "new.example.com|new.example.com" ]; then
+  echo "PASS  改 DOMAIN 时 NODE_ADDR 跟随旧域名一起更新"
+else echo "FAIL  改 DOMAIN 后 NODE_ADDR 仍指向旧域名: got '$out'"; fail=1; fi
+printf 'LIMIT_GB=200\nDOMAIN="old.example.com"\nSUB_HOST="old.example.com"\nPUBLIC_IP="203.0.113.10"\nNODE_ADDR="node2.example.com"\n' > "$MT/env-keep"
+out=$(PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1
+  ENVFILE="'"$MT"'/env-keep"; PUBLIC_IP=198.51.100.20; DOMAIN=new.example.com; _CLI_DOMAIN=new.example.com
+  merge_env_defaults >/dev/null 2>&1
+  printf "%s" "$NODE_ADDR"' 2>/dev/null)
+if [ "$out" = "node2.example.com" ]; then
+  echo "PASS  独立 NODE_ADDR 不会被改 DOMAIN 顺手覆盖"
+else echo "FAIL  独立 NODE_ADDR 被误改: got '$out'"; fail=1; fi
 rm -rf "$MT"
 
 echo
@@ -1572,6 +1597,7 @@ bad_case()  { if run_validate "$@" >/dev/null 2>&1; then echo "FAIL  $D(应被�
 D="默认参数通过校验";      ok_case  -u EXPIRE_AT -u DOMAIN
 D="合法 EXPIRE_AT 通过";   ok_case  EXPIRE_AT="2026-12-31 23:59:59 +0800"
 D="缺时区 EXPIRE_AT 被拒"; bad_case EXPIRE_AT="2026-12-31 23:59:59"
+D="不存在的日历日被拒";    bad_case EXPIRE_AT="2026-02-30 00:00:00 +0800"
 D="仅日期 EXPIRE_AT 被拒"; bad_case EXPIRE_AT="2026-12-31"
 D="非数字端口被拒";        bad_case HY2_PORT="abc"
 D="超范围端口被拒";        bad_case SS_PORT="70000"

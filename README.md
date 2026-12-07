@@ -122,7 +122,7 @@ LIMIT_GB=500 COUNT_MODE=tx AIRPORT_NAME=JP-01 bash install.sh
 | `DOMAIN` | 空（用 IP） | 订阅域名（仅支持单个）；填了需自己把 DNS A 记录指向本机 IP。脚本只处理一个订阅域名，需要备用域名请手动改 nginx 的 `server_name`。 |
 | `AIRPORT_NAME` | `US-01` | 客户端里的订阅显示名 |
 | `PUBLIC_IP` | 自动探测 | 探测失败时手动指定。探测顺序: curl v4 → ip -4 路由 → curl v6 → ip -6 路由, 纯 IPv6 机也能自动识别 |
-| `NODE_ADDR` | 同 `PUBLIC_IP` | 节点 `server:` 用的连接地址。**纯 IPv6 机建议填已配 AAAA 的域名**(不少客户端对 IPv6 字面量支持不好)；填了不影响订阅 URL |
+| `NODE_ADDR` | 同 `PUBLIC_IP` | 节点 `server:` 用的连接地址。**纯 IPv6 机建议填已配 AAAA 的域名**(不少客户端对 IPv6 字面量支持不好)；填了不影响订阅 URL。改 `DOMAIN` 时，若 `NODE_ADDR` 正好等于旧域名会一起跟随；填的是其它域名/IP 则保持不动 |
 | `HY2_PORT` / `ANYTLS_PORT` / `SS_PORT` | `443` / `4434` / `4435` | 各协议端口（HY2 走 UDP，SS2022 同时用 TCP+UDP；三者必须互不相同） |
 | `SS_METHOD` | `2022-blake3-aes-128-gcm` | SS2022 加密方法（可改 `2022-blake3-aes-256-gcm` / `2022-blake3-chacha20-poly1305`，密钥长度脚本自动适配） |
 | `TLS_SNI` | `www.bing.com` | HY2/AnyTLS 自签证书 CN 与客户端 SNI |
@@ -153,7 +153,7 @@ sudo bash install.sh panel-pass <密码>   # 给看板页加登录(自定义登�
 sudo bash install.sh links       # 打印每个节点分享链接 + 两个订阅 URL(+ 二维码)
 sudo bash install.sh status      # 状态体检: 服务/配置/端口/时间/证书/限额/订阅可达
 sudo bash install.sh doctor      # 一键自检常见坑: sysctl调优/防火墙+安全组/证书到期/外部可达/内存+swap+IO压力, 带修复提示
-sudo bash install.sh set LIMIT_GB=500 COUNT_MODE=tx   # 可改 LIMIT_GB/EXPIRE_AT/COUNT_MODE/INTERFACE/SUB_TLS; 其余参数带环境变量重跑 install.sh
+sudo bash install.sh set LIMIT_GB=500 COUNT_MODE=tx   # 可改 LIMIT_GB/EXPIRE_AT/COUNT_MODE/INTERFACE/SUB_TLS; EXPIRE_AT= 表示清除到期日; 其余参数带环境变量重跑 install.sh
 sudo bash install.sh backup      # 打包密钥+运行参数+证书 -> /root/sing-box-backup-时间.tar.gz
 sudo bash install.sh restore <文件>   # 新 VPS 上恢复；直连凭证不变
 sudo bash install.sh harden      # SSH 加固: 密钥登录+禁密码+fail2ban(必须先有授权公钥)

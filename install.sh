@@ -351,6 +351,16 @@ ver_ge() { # ver_ge A B  -> A >= B ?
 }
 
 # 装前输入校验(端口/SNI/域名/到期时间), 不合法立即报错, 避免装到一半才崩
+# EXPIRE_AT 的正则只保证"长得像日期"; 2026-02-30 这种不存在的日历日要靠 date 兜底,
+# 否则会一路装到 config_nginx 渲染流量头时才失败, 或者被 set 静默接受。
+# GNU date 才能解析带时区偏移的写法; 极端环境没有 date 时退回"只校验格式", 不阻断。
+expire_date_real() {
+  local v="${1:-}"
+  [ -n "$v" ] || return 0
+  command -v date >/dev/null 2>&1 || return 0
+  date -d "$v" +%s >/dev/null 2>&1
+}
+
 validate_inputs() {
   local p
   for p in "$HY2_PORT" "$ANYTLS_PORT" "$SS_PORT"; do
@@ -386,6 +396,7 @@ validate_inputs() {
   if [ -n "${EXPIRE_AT:-}" ]; then
     [[ "$EXPIRE_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [+-][0-9]{4}$ ]] \
       || die "EXPIRE_AT 格式必须是 'YYYY-MM-DD HH:MM:SS +0800'(含四位时区偏移, 不能是 +08:00 或省略), 当前: '$EXPIRE_AT'"
+    expire_date_real "$EXPIRE_AT" || die "EXPIRE_AT 不是真实存在的日期: '$EXPIRE_AT'(例如 2026-02-30)"
   fi
   [ -z "$OBFS_PASSWORD" ] || case "$OBFS_PASSWORD" in *[!A-Za-z0-9]*) die "OBFS_PASSWORD 只能含字母数字: '$OBFS_PASSWORD'";; esac
   # 布尔开关必须只接受 0/1: 这些值会被 write_env 原样写进 /etc/sing-box-node.env,
@@ -393,7 +404,9 @@ validate_inputs() {
   # "状态文件格式非法", 把用户锁在所有子命令之外。宁可安装前就报错。
   local _flag _flags="ENABLE_HY2 SS_UDP ENABLE_OBFS ENABLE_BLOCK_BT ENABLE_BLOCK_ADS ENABLE_BBR ENABLE_UFW"
   for _flag in $_flags; do
-    printf -v _flag_val '%s' "${!_flag:-}"
+    # 只做一层间接展开(不带 :- 默认值): ${!var:-} 在 bash 4.2(老 CentOS)上不保证可用,
+    # 而这些开关在脚本顶部都有默认值, 不需要默认值兜底。
+    printf -v _flag_val '%s' "${!_flag}"
     case "$_flag_val" in 0|1) ;; *) die "$_flag 只能是 0 或 1(当前: '${_flag_val}'): 关闭用 0, 开启用 1" ;; esac
   done
   unset _flag _flags _flag_val
@@ -881,9 +894,10 @@ merge_env_defaults() {
   [ -f "$ENVFILE" ] || return 0
   local restoring="${1:-0}" v cli
   local current_public="$PUBLIC_IP" current_host="$SUB_HOST" current_interface="$INTERFACE" current_node="$NODE_ADDR" current_domain="$DOMAIN"
-  local old_public=""
+  local old_public="" old_domain=""
   load_node_env || die "运行参数文件格式非法, 为保护现有节点拒绝继续: $ENVFILE"
   old_public="$PUBLIC_IP"
+  old_domain="$DOMAIN"
   # 常规重装时，公网 IP / 网卡优先用本次探测结果：旧 env 可能是换 IP 前的机器留下的。
   # 显式 PUBLIC_IP= / INTERFACE= 会在下面的 _CLI_ 循环里重新赢回来。
   # 跨机 restore 则必须保留新机探测结果，不能让备份里的旧 IP/网卡覆盖。
@@ -932,6 +946,12 @@ merge_env_defaults() {
     || { [ -n "$old_public" ] && [ "$NODE_ADDR" = "$old_public" ]; } \
     || { [ -z "$old_public" ] && { [[ "$NODE_ADDR" =~ ^[0-9.]+$ ]] || [[ "$NODE_ADDR" == *:* ]]; }; }; then
     NODE_ADDR="$PUBLIC_IP"
+  fi
+  # 改域名时: 若 NODE_ADDR 正好等于旧 DOMAIN(用户当初跟着域名填的), 让它跟随新域名。
+  # 只有"完全相等"才跟随 —— 独立域名/其它入口是刻意的选择, 不能擅自改。
+  if [ "$restoring" != 1 ] && [ -n "${_CLI_DOMAIN:-}" ] && [ -n "$old_domain" ] \
+    && [ "${NODE_ADDR:-}" = "$old_domain" ] && [ "$NODE_ADDR" != "$DOMAIN" ]; then
+    NODE_ADDR="$DOMAIN"
   fi
   log "检测到已有运行参数, 沿用(LIMIT_GB=$LIMIT_GB, EXPIRE_AT=${EXPIRE_AT:-未设})"
   return 0
@@ -3014,7 +3034,7 @@ do_doctor() {
 
 do_set() {
   [ -f "$ENVFILE" ] || die "未检测到安装(缺 $ENVFILE)"
-  [ "$#" -ge 1 ] || die "用法: install.sh set KEY=VAL ...  (可改 LIMIT_GB / EXPIRE_AT / COUNT_MODE / INTERFACE / SUB_TLS)"
+  [ "$#" -ge 1 ] || die "用法: install.sh set KEY=VAL ...  (可改 LIMIT_GB / EXPIRE_AT / COUNT_MODE / INTERFACE / SUB_TLS; EXPIRE_AT= 表示清除到期日)"
   if [ -f "$SECRETS" ]; then load_secrets || die "密钥文件格式非法: $SECRETS"; fi
   load_node_env || die "运行参数文件格式非法: $ENVFILE"
   if [ -f "$WARP_ENV" ]; then load_warp_env || die "WARP 状态文件格式非法: $WARP_ENV"; fi
@@ -3037,7 +3057,12 @@ do_set() {
                   # 流量头不更新且配额自动停机静默失效。有 ip 命令时落盘前就拦掉(测试机无 ip 则跳过)。
                   if command -v ip >/dev/null 2>&1; then ip -br link show "$val" >/dev/null 2>&1 || die "网卡不存在: $val(用 ip -br link 查真实名)"; fi
                   INTERFACE="$val"; iface_changed=1 ;;
-      EXPIRE_AT)  [[ "$val" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [+-][0-9]{4}$ ]] || die "EXPIRE_AT 格式须为 'YYYY-MM-DD HH:MM:SS +0800'"; EXPIRE_AT="$val" ;;
+      EXPIRE_AT)  # 空值 = 清除到期日(订阅头 expire=0); 非空才校验格式+真实日历日
+                  if [ -n "$val" ]; then
+                    [[ "$val" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [+-][0-9]{4}$ ]] || die "EXPIRE_AT 格式须为 'YYYY-MM-DD HH:MM:SS +0800'(清除请用 EXPIRE_AT=)"
+                    expire_date_real "$val" || die "EXPIRE_AT 不是真实存在的日期: '$val'(例如 2026-02-30)"
+                  fi
+                  EXPIRE_AT="$val" ;;
       HY2_UP_MBPS|HY2_DOWN_MBPS|HY2_UP|HY2_DOWN|HY2_HOP_RANGE)
                   die "$key 已下线(HY2 固定 UDP 443 + 自动拥塞控制), 不能再通过 set 修改" ;;
       *) die "不支持的键: $key (可改 LIMIT_GB / EXPIRE_AT / COUNT_MODE / INTERFACE / SUB_TLS)" ;;
