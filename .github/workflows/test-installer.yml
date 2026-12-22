@@ -19,7 +19,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        # 固定到 commit SHA(而不是可移动的 @v7 tag): tag 被改写/仓库被接管时不会静默换代码。
+        # v7 与 v7.0.1 指向同一 commit; 升级时连同注释一起改。
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run installer tests
         run: bash test_install.sh
