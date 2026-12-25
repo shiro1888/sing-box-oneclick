@@ -18,11 +18,12 @@ TMP="${TMPDIR:-/tmp}"
 # Git Bash 的 tar 会把 C:/... 当成远程主机；备份/恢复测试改用 POSIX 路径。
 if command -v cygpath >/dev/null 2>&1; then TPOSIX="$(cygpath -u "$TMP")"; else TPOSIX="$TMP"; fi
 
-# 公共测试参数(导出, 供子shell source 后复用)
+# 公共测试参数(导出, 供子shell source 后复用; SB_ACTIVE_WAIT=0 避免单测反复 sleep 1s, 延迟崩溃专测会显式覆写为 1)
 export SB_DIR="$TMP/sbtest" HY2_PORT=443 ANYTLS_PORT=4434 \
   HY2_PASSWORD=pw1 ANYTLS_PASSWORD=pw2 \
   TLS_SNI=www.bing.com PUBLIC_IP=1.2.3.4 LIMIT_GB=200 \
-  SS_PORT=4435 SS_METHOD=2022-blake3-aes-128-gcm SS_PASSWORD=MTIzNDU2Nzg5MGFiY2RlZg==
+  SS_PORT=4435 SS_METHOD=2022-blake3-aes-128-gcm SS_PASSWORD=MTIzNDU2Nzg5MGFiY2RlZg== \
+  SB_ACTIVE_WAIT=0
 
 # 在干净子shell里 source 脚本(guard 阻止 main 运行)并调用一个渲染函数
 render() { PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; '"$1"; }
@@ -1494,6 +1495,17 @@ if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/nu
   do_restart' >/dev/null 2>&1; then
   echo "FAIL  do_restart 把启动即挂报成成功"; fail=1
 else echo "PASS  do_restart 重启后服务未存活会报失败"; fi
+# 模拟 Type=simple 延迟崩溃: restart 后立刻查 is-active 仍为 0, 经 sleep 观察窗后才变为 3;
+# 若未等观察窗直接判成功会漏抓此类故障, 必须先 sleep 再 is-active 并回滚旧配置。
+echo '{"old":1}' > "$RS/config.json"; echo '{"new":1}' > "$RS/new.json"
+if PYTHON="$PYTHON_BIN" SB_ACTIVE_WAIT=1 bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+  SB_DIR="'"$RS"'"; slept=0; sleep(){ slept=1; }
+  systemctl(){ case "$1" in restart) return 0;; is-active) [ "$slept" = 1 ] && return 3 || return 0;; *) return 0;; esac; }
+  apply_singbox_config "'"$RS"'/new.json"; rc=$?
+  [ "$rc" -ne 0 ] && [ "$slept" = 1 ] && grep -q old "'"$RS"'/config.json" && exit 0
+  exit 1' >/dev/null 2>&1; then
+  echo "PASS  apply_singbox_config 经观察窗抓到延迟崩溃并回滚旧配置"
+else echo "FAIL  apply_singbox_config 未等待观察窗即检查 is-active"; fail=1; fi
 rm -rf "$RS"
 
 # do_update: 配置已切上线(提交点)之后订阅失败, 不能再回滚 secrets(否则线上密码与 secrets 不一致);

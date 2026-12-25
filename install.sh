@@ -2721,8 +2721,7 @@ do_restore() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     if [ "$RESTORE_TX_OLD_SINGBOX_ACTIVE" = 1 ]; then
       systemctl reset-failed sing-box >/dev/null 2>&1 || true
-      systemctl restart sing-box >/dev/null 2>&1 || rollback_rc=1
-      systemctl is-active --quiet sing-box >/dev/null 2>&1 || rollback_rc=1
+      restart_singbox_and_verify 1 || rollback_rc=1
     else
       systemctl stop sing-box >/dev/null 2>&1 || true
     fi
@@ -3099,8 +3098,7 @@ do_set() {
     restore_files "$tx_bak" "${set_paths[@]}" || rollback_rc=1
     if [ -f "$SB_DIR/config.json" ]; then
       systemctl reset-failed sing-box >/dev/null 2>&1 || true
-      systemctl restart sing-box >/dev/null 2>&1 || rollback_rc=1
-      systemctl is-active --quiet sing-box >/dev/null 2>&1 || rollback_rc=1
+      restart_singbox_and_verify 1 || rollback_rc=1
     fi
     if nginx -t >/dev/null 2>&1; then
       systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || rollback_rc=1
@@ -3198,9 +3196,9 @@ do_update() {
 
 do_restart() {
   local failed=0
-  # restart 返回 0 只代表 systemd 受理了; Type=simple 服务可能启动后立刻退出,
-  # 必须再确认 is-active, 否则会把"重启了但节点已挂"报成成功。
-  if systemctl restart sing-box 2>/dev/null && systemctl is-active --quiet sing-box 2>/dev/null; then
+  # restart 返回 0 只代表 systemd 受理了; Type=simple 服务可能启动后短暂延迟才退出,
+  # 经短暂观察窗再确认 is-active, 否则会把"重启了但节点已挂"报成成功。
+  if restart_singbox_and_verify 1; then
     ok "sing-box 已重启"
   else
     err "sing-box 重启失败或启动后立即退出(看 systemctl status sing-box)"
@@ -3317,6 +3315,20 @@ do_uninstall() {
   ok "已卸载(保留 sing-box 程序与网络优化 sysctl; 备份见上)"
 }
 
+# Type=simple 服务在 systemctl restart 返回 0 后仍可能耗时数十至数百毫秒才崩溃退出
+# (端口被占/证书权限/运行时错误); 等待一个短暂观察窗再确认 is-active, 避免把"启动即挂"报成成功。
+# SB_ACTIVE_WAIT 默认 1 秒(纯整数兼容 BusyBox/GNU); 单测可设 0 避免拖慢。
+restart_singbox_and_verify() {
+  local quiet="${1:-0}" wait_s="${SB_ACTIVE_WAIT:-1}"
+  if [ "$quiet" = 1 ]; then
+    systemctl restart sing-box >/dev/null 2>&1 || return 1
+  else
+    systemctl restart sing-box || return 1
+  fi
+  if [ "$wait_s" != 0 ]; then sleep "$wait_s" 2>/dev/null || sleep 1; fi
+  systemctl is-active --quiet sing-box >/dev/null 2>&1
+}
+
 # 用已校验通过的临时配置替换正式 config 并重启 sing-box; 重启失败则回滚旧配置并拉回旧服务。
 # 用法: apply_singbox_config <临时配置文件>  返回 0=成功切到新配置 / 1=已回滚(调用方仍需自行 rm 临时文件)。
 # 仅校验通过(sing-box check)还不够: 端口被占、运行时环境或 systemd 问题都可能让 restart 失败,
@@ -3330,9 +3342,9 @@ apply_singbox_config() {
     if ! cp -a "$SB_DIR/config.json" "$bak"; then rm -f "$bak"; return 1; fi
   fi
   if ! install -m600 "$newc" "$SB_DIR/config.json"; then rm -f "$bak"; return 1; fi
-  # Type=simple 服务在 restart 返回 0 后仍可能立刻退出(端口被占/运行时错误),
-  # 必须再确认 is-active, 否则会把假成功当成功、还删掉回滚备份。
-  if systemctl restart sing-box && systemctl is-active --quiet sing-box; then
+  # Type=simple 服务在 restart 返回 0 后仍可能短暂延迟才退出(端口被占/运行时错误),
+  # 经短暂观察窗再确认 is-active, 否则会把假成功当成功、还删掉回滚备份。
+  if restart_singbox_and_verify 0; then
     [ -n "$bak" ] && rm -f "$bak"
     return 0
   fi
@@ -3343,9 +3355,8 @@ apply_singbox_config() {
       return 1
     fi
     systemctl reset-failed sing-box >/dev/null 2>&1 || true   # 清掉 failed 状态, 否则 restart 可能不动
-    systemctl restart sing-box >/dev/null 2>&1 || true
     # 回滚后必须确认旧配置真的起来了; 否则别让调用方误报"节点不受影响"
-    if systemctl is-active --quiet sing-box; then
+    if restart_singbox_and_verify 1; then
       rm -f "$bak"
     else
       err "回滚后 sing-box 仍未运行! 配置备份保留在 $bak；手动查: systemctl status sing-box"
@@ -3455,8 +3466,7 @@ do_warp() {
       local rollback_rc=0
       restore_files "$warp_off_bak" "$SB_DIR/config.json" "$WARP_ENV" || rollback_rc=1
       systemctl reset-failed sing-box >/dev/null 2>&1 || true
-      systemctl restart sing-box >/dev/null 2>&1 || rollback_rc=1
-      systemctl is-active --quiet sing-box >/dev/null 2>&1 || rollback_rc=1
+      restart_singbox_and_verify 1 || rollback_rc=1
       if [ "$rollback_rc" -eq 0 ]; then rm -rf "$warp_off_bak"; else err "WARP 关闭回滚不完整，备份保留在: $warp_off_bak"; fi
       return "$rollback_rc"
     }
@@ -3528,8 +3538,7 @@ do_warp() {
     local rollback_rc=0
     restore_files "$warp_state_bak" "$SB_DIR/config.json" "$WARP_ENV" || rollback_rc=1
     systemctl reset-failed sing-box >/dev/null 2>&1 || true
-    systemctl restart sing-box >/dev/null 2>&1 || rollback_rc=1
-    systemctl is-active --quiet sing-box >/dev/null 2>&1 || rollback_rc=1
+    restart_singbox_and_verify 1 || rollback_rc=1
     if [ "$rollback_rc" -eq 0 ]; then rm -rf "$warp_state_bak"; else err "WARP 回滚不完整，备份保留在: $warp_state_bak"; fi
     return "$rollback_rc"
   }
@@ -3616,8 +3625,7 @@ do_install() {
     fi
     if [ "$INSTALL_TX_OLD_SINGBOX_ACTIVE" = 1 ]; then
       systemctl reset-failed sing-box >/dev/null 2>&1 || true
-      systemctl restart sing-box >/dev/null 2>&1 || rollback_rc=1
-      systemctl is-active --quiet sing-box >/dev/null 2>&1 || rollback_rc=1
+      restart_singbox_and_verify 1 || rollback_rc=1
     else
       systemctl stop sing-box >/dev/null 2>&1 || true
     fi
