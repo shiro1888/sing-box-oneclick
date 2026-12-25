@@ -1477,6 +1477,100 @@ else echo "FAIL  防锁死护栏被放宽(注释行被当成公钥)"; fail=1; fi
 rm -rf "$HD2"
 
 echo
+echo "=== 4y) 重启存活校验 / update 提交点 / admin 端口校验 / doctor 提示 ==="
+# Type=simple 服务 restart 返回 0 后仍可能立刻退出; 成功路径必须再确认 is-active,
+# 否则会把"启动即挂"报成成功, 还会把回滚备份删掉。
+RS="$TMP/restart-alive"; rm -rf "$RS"; mkdir -p "$RS"
+echo '{"old":1}' > "$RS/config.json"; echo '{"new":1}' > "$RS/new.json"
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+  SB_DIR="'"$RS"'"; systemctl(){ case "$1" in restart) return 0;; is-active) return 3;; *) return 0;; esac; }
+  apply_singbox_config "'"$RS"'/new.json"; rc=$?
+  [ "$rc" -ne 0 ] && grep -q old "'"$RS"'/config.json" && exit 0
+  exit 1' >/dev/null 2>&1; then
+  echo "PASS  apply_singbox_config 重启后秒退会回滚旧配置并返回非0"
+else echo "FAIL  apply_singbox_config 把启动即挂当成功"; fail=1; fi
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+  systemctl(){ case "$1" in restart) return 0;; is-active) return 3;; *) return 0;; esac; }
+  do_restart' >/dev/null 2>&1; then
+  echo "FAIL  do_restart 把启动即挂报成成功"; fail=1
+else echo "PASS  do_restart 重启后服务未存活会报失败"; fi
+rm -rf "$RS"
+
+# do_update: 配置已切上线(提交点)之后订阅失败, 不能再回滚 secrets(否则线上密码与 secrets 不一致);
+# 配置尚未落地前的失败仍必须回滚 secrets。
+UP="$TMP/update-commit"; rm -rf "$UP"; mkdir -p "$UP/sb" "$UP/www"
+printf 'SUB_PATH=/sub-old.yaml\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\n' > "$UP/secrets"
+printf 'LIMIT_GB=200\nEXPIRE_AT=""\nINTERFACE=eth0\nCOUNT_MODE=tx\nSUB_HOST="1.2.3.4"\nPUBLIC_IP="1.2.3.4"\nDOMAIN=""\nAIRPORT_NAME="US-01"\nNODE_ADDR="1.2.3.4"\nHY2_PORT=443\nANYTLS_PORT=4434\nSS_PORT=4435\nSS_METHOD=2022-blake3-aes-128-gcm\nTLS_SNI=www.bing.com\nSUB_TLS=auto\nENABLE_HY2=1\nENABLE_OBFS=1\nSS_UDP=1\n' > "$UP/env"
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+  SB_DIR="'"$UP"'/sb"; WWW="'"$UP"'/www"; SECRETS="'"$UP"'/secrets"; ENVFILE="'"$UP"'/env"
+  sing-box(){ if [ "$1" = version ]; then echo "sing-box version 1.13.0"; else return 0; fi; }
+  systemctl(){ return 0; }; curl(){ return 0; }
+  write_subscription(){ return 1; }
+  do_update' >/dev/null 2>&1; then
+  echo "FAIL  do_update 订阅失败应返回非0"; fail=1
+elif grep -qE '^HY2_PASSWORD=[A-Za-z0-9]+$' "$UP/secrets" && grep -qE '^ANYTLS_PASSWORD=[A-Za-z0-9]+$' "$UP/secrets" \
+     && grep -q '"anytls-in"' "$UP/sb/config.json"; then
+  echo "PASS  update 配置生效后订阅失败不回滚 secrets(凭证与线上配置一致)"
+else echo "FAIL  update 提交点后 secrets 被回滚, 与线上配置不一致"; fail=1; fi
+printf 'SUB_PATH=/sub-old.yaml\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\n' > "$UP/secrets"; rm -f "$UP/sb/config.json"
+if PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+  SB_DIR="'"$UP"'/sb"; WWW="'"$UP"'/www"; SECRETS="'"$UP"'/secrets"; ENVFILE="'"$UP"'/env"
+  sing-box(){ if [ "$1" = version ]; then echo "sing-box version 1.13.0"; else return 0; fi; }
+  systemctl(){ return 0; }; curl(){ return 0; }
+  write_singbox_config(){ return 1; }
+  do_update' >/dev/null 2>&1; then
+  echo "FAIL  do_update 配置失败应返回非0"; fail=1
+elif ! grep -q '^HY2_PASSWORD=' "$UP/secrets"; then
+  echo "PASS  update 配置未落地前失败仍回滚 secrets"
+else echo "FAIL  update 配置失败后 secrets 未回滚"; fail=1; fi
+rm -rf "$UP"
+
+# do_admin: ADMIN_PORT 写盘前校验, 非法值不能写坏 admin.env(否则下次 load_admin_env 直接拒绝启动)
+AD="$TMP/admin-port"; rm -rf "$AD"; mkdir -p "$AD"
+printf 'HY2_PASSWORD=pw1\nANYTLS_PASSWORD=pw2\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\nSUB_PATH=/s.yaml\n' > "$AD/secrets"
+printf 'LIMIT_GB=200\nEXPIRE_AT=""\nINTERFACE=eth0\nCOUNT_MODE=tx\nSUB_HOST=1.2.3.4\nPUBLIC_IP=1.2.3.4\nNODE_ADDR=1.2.3.4\n' > "$AD/env"
+admin_bad_port() {
+  PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+    SB_DIR="'"$AD"'"; SECRETS="'"$AD"'/secrets"; ENVFILE="'"$AD"'/env"; ADMIN_ENV="'"$AD"'/admin.env"
+    systemctl(){ return 0; }; python3(){ :; }
+    _CLI_ADMIN_PORT="'"$1"'"
+    ( do_admin ) >/dev/null 2>&1' >/dev/null 2>&1
+}
+if ! admin_bad_port 8088a && [ ! -e "$AD/admin.env" ] \
+   && ! admin_bad_port 70000 && [ ! -e "$AD/admin.env" ] \
+   && ! admin_bad_port 0 && [ ! -e "$AD/admin.env" ]; then
+  echo "PASS  admin 拒绝非法/越界 ADMIN_PORT 且不写坏 admin.env"
+else echo "FAIL  admin 非法端口未被拦或已写盘"; ls -l "$AD/admin.env" 2>/dev/null; fail=1; fi
+rm -rf "$AD"
+
+# doctor 的 ufw 提示必须跟随实际启用的协议(关掉的协议不再提示放行对应端口)
+DR="$TMP/doctor-hint"; rm -rf "$DR"; mkdir -p "$DR/sb" "$DR/www"
+printf 'HY2_PASSWORD=pw1\nANYTLS_PASSWORD=pw2\nSS_PASSWORD="MTIzNDU2Nzg5MGFiY2RlZg=="\nSUB_PATH=/s.yaml\n' > "$DR/secrets"
+printf 'LIMIT_GB=200\nEXPIRE_AT=""\nINTERFACE=eth0\nCOUNT_MODE=tx\nSUB_HOST=1.2.3.4\nPUBLIC_IP=1.2.3.4\nNODE_ADDR=1.2.3.4\nHY2_PORT=443\nANYTLS_PORT=4434\nSS_PORT=4435\nSS_METHOD=2022-blake3-aes-128-gcm\nTLS_SNI=www.bing.com\nSUB_TLS=0\nENABLE_HY2=0\nENABLE_OBFS=1\nSS_UDP=0\n' > "$DR/env"
+printf '{"inbounds":[{"tag":"ss-in"}]}' > "$DR/sb/config.json"
+doctor_stub() {
+  PYTHON="$PYTHON_BIN" bash -c 'set +euo pipefail; source ./install.sh >/dev/null 2>&1; set +e
+    SB_DIR="'"$DR"'/sb"; WWW="'"$DR"'/www"; SECRETS="'"$DR"'/secrets"; ENVFILE="'"$DR"'/env"
+    TRAFFIC_PY="'"$DR"'/nope.py"
+    systemctl(){ printf active; }; sing-box(){ return 0; }; nginx(){ return 0; }
+    ss(){ return 0; }; sysctl(){ echo 16777216; }; ufw(){ echo "Status: active"; }
+    timedatectl(){ echo yes; }; curl(){ return 0; }
+    do_doctor' 2>/dev/null
+}
+out="$(doctor_stub)"
+if printf '%s\n' "$out" | grep 'ufw 已启用' | grep -qF '80/tcp、4435/tcp' \
+   && ! printf '%s\n' "$out" | grep 'ufw 已启用' | grep -qE '4434|4435/udp|443/udp|443/tcp'; then
+  echo "PASS  doctor ufw 提示按实际协议过滤(关闭 AnyTLS/HY2/UDP/HTTPS 不再提示对应端口)"
+else echo "FAIL  doctor ufw 提示未按实际协议过滤"; printf '%s\n' "$out" | grep 'ufw 已启用'; fail=1; fi
+sed -i 's/^SUB_TLS=0$/SUB_TLS=auto/' "$DR/env"
+: > "$DR/sb/sub.crt"
+out="$(doctor_stub)"
+if printf '%s\n' "$out" | grep -qF '订阅证书只放了一半'; then
+  echo "PASS  doctor 提示订阅证书只放一半(443 不会启用)"
+else echo "FAIL  doctor 未提示证书半缺失"; fail=1; fi
+rm -rf "$DR"
+
+echo
 echo "=== 5) 流量头 + 内嵌脚本 ==="
 render 'render_header "2026-12-31 23:59:59 +0800"' > "$TMP/hdr.txt"
 if grep -q 'add_header Subscription-Userinfo "upload=0; download=0; total=214748364800; expire=1798732799" always;' "$TMP/hdr.txt"; then
@@ -1634,6 +1728,7 @@ cleanup_tmp() {
     "$TMP/secrets-order" "$TMP/cert-persist" "$TMP/update-state" "$TMP/maint-lock" \
     "$TMP/obfs" "$TMP/harden" "$TMP/merge-ip" "$TMP/obfs-render" "$TMP/nginx-tls" \
     "$TMP/warp-off" "$TMP/cert-cn" "$TMP/harden-opts" "$TMP/__pycache__" \
+    "$TMP/restart-alive" "$TMP/update-commit" "$TMP/admin-port" "$TMP/doctor-hint" \
     "$TMP/e" "$TMP/hdr.txt" "$TMP/traffic_limit.py" "$TMP/sub.yaml" "$TMP/sub2.yaml" \
     "$TMP/mergeenv.env" "$TMP/merge-address.env"; do
     rm -rf "$p" 2>/dev/null || true

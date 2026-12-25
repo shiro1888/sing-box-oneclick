@@ -2590,6 +2590,11 @@ do_admin() {
   # token + 端口(复用已有 token, 避免每次换)
   if [ -f "$ADMIN_ENV" ]; then load_admin_env || die "管理面板状态文件格式非法: $ADMIN_ENV"; fi
   [ -n "${_CLI_ADMIN_PORT:-}" ] && ADMIN_PORT="$_CLI_ADMIN_PORT"
+  ADMIN_PORT="${ADMIN_PORT:-8088}"
+  # 写盘前校验: 非数字写进 admin.env 会让下一次 load_admin_env 直接报"格式非法"把 admin 锁死;
+  # 越界端口会被 systemd 拒绝或让 python 绑到随机端口。
+  case "$ADMIN_PORT" in ''|*[!0-9]*) die "ADMIN_PORT 必须是 1-65535 的数字(当前: '$ADMIN_PORT')";; esac
+  { [ "$ADMIN_PORT" -ge 1 ] && [ "$ADMIN_PORT" -le 65535 ]; } || die "ADMIN_PORT 超出范围 1-65535(当前: '$ADMIN_PORT')"
   local token; token="${ADMIN_TOKEN:-$(openssl rand -hex 24)}"
   atomic_write_file "$ADMIN_ENV" 600 <<EOF || die "写入管理面板状态失败"
 ADMIN_TOKEN=$token
@@ -2976,7 +2981,13 @@ do_doctor() {
   [ "$miss" = 0 ] && P "节点端口本地监听正常 ($(printf '%s' "$want" | tr ' ' '/'))"
   # 5) 防火墙 / 安全组(头号坑)
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-    A "ufw 已启用: 确认放行 $ANYTLS_PORT/tcp、$SS_PORT/tcp(+udp)、80/tcp$([ "$ENABLE_HY2" = 1 ] && printf '、%s/udp' "$HY2_PORT")$(subscription_tls_enabled && printf '、443/tcp')"
+    # 提示跟着实际启用的协议/端口走: 关掉的协议不该再让人去放行对应端口
+    local ufw_hint="80/tcp、$SS_PORT/tcp"
+    [ "$ANYTLS_OK" = 1 ] && ufw_hint="$ANYTLS_PORT/tcp、$ufw_hint"
+    [ "$SS_UDP" = 1 ] && ufw_hint="$ufw_hint、$SS_PORT/udp"
+    [ "$ENABLE_HY2" = 1 ] && ufw_hint="$ufw_hint、$HY2_PORT/udp"
+    subscription_tls_enabled && nginx_tls_serving && ufw_hint="$ufw_hint、443/tcp"
+    A "ufw 已启用: 确认放行 $ufw_hint"
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     A "firewalld 已启用: 确认放行对应端口(含 UDP)"
   else
@@ -2995,6 +3006,8 @@ do_doctor() {
     subscription_tls_enabled && ! nginx_tls_serving && W "订阅证书已就位但 nginx 未启用 443: 重跑 install 或 set SUB_TLS=1"
   elif [ "$SUB_TLS" = 1 ]; then
     W "SUB_TLS=1 但订阅证书缺失: $(sub_cert_file) / $(sub_key_file)"
+  elif [ "$SUB_TLS" != 0 ] && { [ -f "$(sub_cert_file)" ] || [ -f "$(sub_key_file)" ]; }; then
+    W "订阅证书只放了一半(证书与私钥必须成对): $(sub_cert_file) / $(sub_key_file), 443 HTTPS 不会启用"
   fi
   # 8) 订阅可达
   # 必须带 Host: 订阅 server 绑的是 server_name $SUB_HOST, 不带 Host 会命中默认 server(return 404),
@@ -3142,8 +3155,9 @@ do_update() {
   [ -n "${PUBLIC_IP:-}" ] || detect_net
   SUB_HOST="${SUB_HOST:-$PUBLIC_IP}"
   hydrate_legacy_runtime_state
-  # gen_secrets 可能补齐/轮换缺失凭证并重写 secrets。update 不在 do_install 的事务里,
-  # 后面任何一步失败都必须把 secrets 还原, 否则会留下"凭证已换、配置却没落地"的半套状态。
+  # gen_secrets 可能补齐/轮换缺失凭证并重写 secrets。update 不在 do_install 的事务里:
+  # 在配置成功切上线之前失败要把 secrets 还原(避免"凭证已换、配置却没落地");
+  # 配置一旦生效, 新 secrets 就是线上真实凭证, 不能再回滚(见下方提交点)。
   local secrets_bak="" old_sub="$SUB_PATH" old_b64="$SUB_B64_PATH" old_panel="$PANEL_PATH"
   if [ -f "$SECRETS" ]; then
     secrets_bak="$(mktemp "$SB_DIR/.update-secrets.XXXXXX")" || die "无法创建更新回滚目录"
@@ -3160,30 +3174,38 @@ do_update() {
     _rollback_update_secrets
     die "更新后重建配置失败，旧配置已回滚；看 systemctl status sing-box"
   fi
+  # 提交点: 配置已切上线并重启成功, 新 secrets 就是线上真实凭证。
+  # 后续订阅/nginx 失败只能提示重跑 install 修复, 绝不能再回滚 secrets,
+  # 否则线上密码与 secrets 不一致, backup 会漏掉真实凭证。
+  if [ -n "$secrets_bak" ]; then rm -f "$secrets_bak"; secrets_bak=""; fi
   if [ -n "${SUB_PATH:-}" ]; then
     if ! SUB_URL_MODE=served write_subscription; then
-      _rollback_update_secrets
-      die "配置已更新，但订阅/看板重建失败；请重跑 install.sh 修复"
+      die "配置已更新(新凭证已生效)，但订阅/看板重建失败；请重跑 install.sh 修复订阅"
     fi
     # 老版本 secrets 缺 SUB_B64_PATH/PANEL_PATH 时 gen_secrets 会生成新随机路径。
     # 此时只写文件不重配 nginx, 订阅 URL 会 404; 必须把新的精确 location 落下去。
     if [ "$SUB_PATH" != "$old_sub" ] || [ "${SUB_B64_PATH:-}" != "$old_b64" ] || [ "${PANEL_PATH:-}" != "$old_panel" ]; then
       EXPIRE_VALUE="${EXPIRE_AT:-}"
       if ! config_nginx; then
-        _rollback_update_secrets
-        die "配置已更新，但订阅路径变化后重配 nginx 失败；请重跑 install.sh 修复"
+        die "配置已更新(新凭证已生效)，但订阅路径变化后重配 nginx 失败；请重跑 install.sh 修复"
       fi
       ok "订阅/看板路径已变化, nginx 已同步新路径"
     fi
   fi
-  [ -n "$secrets_bak" ] && rm -f "$secrets_bak"
   ok "配置/订阅已按 sing-box ${SB_VER:-unknown} 重建"
   print_pending_notes
 }
 
 do_restart() {
   local failed=0
-  if systemctl restart sing-box 2>/dev/null; then ok "sing-box 已重启"; else err "sing-box 重启失败"; failed=1; fi
+  # restart 返回 0 只代表 systemd 受理了; Type=simple 服务可能启动后立刻退出,
+  # 必须再确认 is-active, 否则会把"重启了但节点已挂"报成成功。
+  if systemctl restart sing-box 2>/dev/null && systemctl is-active --quiet sing-box 2>/dev/null; then
+    ok "sing-box 已重启"
+  else
+    err "sing-box 重启失败或启动后立即退出(看 systemctl status sing-box)"
+    failed=1
+  fi
   if systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null; then ok "nginx 已重载"; else err "nginx 重载失败"; failed=1; fi
   return "$failed"
 }
@@ -3308,11 +3330,13 @@ apply_singbox_config() {
     if ! cp -a "$SB_DIR/config.json" "$bak"; then rm -f "$bak"; return 1; fi
   fi
   if ! install -m600 "$newc" "$SB_DIR/config.json"; then rm -f "$bak"; return 1; fi
-  if systemctl restart sing-box; then
+  # Type=simple 服务在 restart 返回 0 后仍可能立刻退出(端口被占/运行时错误),
+  # 必须再确认 is-active, 否则会把假成功当成功、还删掉回滚备份。
+  if systemctl restart sing-box && systemctl is-active --quiet sing-box; then
     [ -n "$bak" ] && rm -f "$bak"
     return 0
   fi
-  warn "sing-box 重启失败, 回滚到旧配置并拉回旧服务..."
+  warn "sing-box 重启失败或启动后立即退出, 回滚到旧配置并拉回旧服务..."
   if [ -n "$bak" ]; then
     if ! install -m600 "$bak" "$SB_DIR/config.json"; then
       err "回滚旧 sing-box 配置失败，备份保留在 $bak"
